@@ -134,6 +134,27 @@ export class CreateJobApplicationDto {
   @IsOptional()
   @IsUUID()
   appliedPositionId?: string;
+
+  /**
+   * The real posting this application answers, when it was filed from a posting
+   * detail. Optional so store-level applications and builds released before
+   * postings existed keep working. A blank value (an untouched multipart field)
+   * is treated as absent rather than refused.
+   *
+   * E8 OVERRIDE: when `postingId` is present the server derives
+   * `appliedPositionId`/`appliedDepartmentId` FROM THE POSTING and ignores any
+   * client `appliedPositionId` — the posting is authoritative for the position.
+   *
+   * This field is declared because `main.ts` uses
+   * `ValidationPipe({ whitelist: true, forbidNonWhitelisted: true })`: an
+   * undeclared `postingId` on the body would make a new staff build get 400.
+   */
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string' && value.trim() === '' ? undefined : value,
+  )
+  @IsOptional()
+  @IsUUID()
+  postingId?: string;
 }
 
 /**
@@ -152,6 +173,15 @@ export class ListJobApplicationsQueryDto {
   @IsOptional()
   @IsEnum(JobApplicationStatus)
   status?: JobApplicationStatus;
+
+  /**
+   * Restricts the inbox to the applicants of one posting. Declared because the
+   * global ValidationPipe forbids non-whitelisted query params; the owner's
+   * posting detail sends it.
+   */
+  @IsOptional()
+  @IsUUID()
+  postingId?: string;
 
   // Both bounds are explicit: an unbounded page drives a large OFFSET scan and
   // an unbounded limit drives an arbitrarily large response.
@@ -202,6 +232,13 @@ export interface JobApplicationItemDto {
   /** R1: the applied position/department snapshot, resolved to names. */
   appliedPositionName: string | null;
   appliedDepartmentName: string | null;
+  /**
+   * The posting this application answered, and its title snapshotted at apply
+   * time. Null for a store-level application or a legacy build. The title is
+   * kept even after the posting is edited, closed, or hard-deleted.
+   */
+  postingId: string | null;
+  postingTitle: string | null;
   /** Null when not given or once redacted. */
   address: string | null;
   /**

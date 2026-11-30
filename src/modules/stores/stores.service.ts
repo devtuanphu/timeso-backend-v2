@@ -66,6 +66,7 @@ import { EmployeeLeaveRequest, LeaveRequestStatus } from './entities/employee-le
 import { EmployeeFace } from './entities/employee-face.entity';
 import { ChatGroupMember } from '../chat-groups/entities/chat-group-member.entity';
 import { JobApplication, JobApplicationStatus } from './entities/job-application.entity';
+import { JobPosting, JobPostingStatus } from './entities/job-posting.entity';
 import { isSafeSelfieFilename, jobApplicationSelfieUrl } from './job-application-selfie.storage';
 import { currentStintContracts, currentStintSql, stintFloor, stintStartVnDate } from './employment-stint.utils';
 import { ymdOf } from './work-terms.utils';
@@ -744,11 +745,13 @@ export class StoresService {
         message: 'Tìm kiếm cửa hàng không khả dụng cho tài khoản này.',
       });
     }
+    // A PENDING profile is an open job application, not membership: counting it
+    // took search away from everyone who had applied anywhere.
     const activeMembership = await this.profileRepository
       .createQueryBuilder('profile')
       .where('profile.accountId = :accountId', { accountId })
-      .andWhere('profile.employmentStatus != :terminated', {
-        terminated: EmploymentStatus.TERMINATED,
+      .andWhere('profile.employmentStatus IN (:...employed)', {
+        employed: [...EMPLOYED_STATUSES],
       })
       .getExists();
     if (activeMembership) {
@@ -799,19 +802,60 @@ export class StoresService {
         ward: string | null;
         city: string | null;
       }>();
+    const page = rows.slice(0, query.limit);
+    // Additive: how many PUBLISHED, non-expired, live postings each store has,
+    // in ONE grouped query over the ≤20 page ids (no N+1). Best-effort — a
+    // failure defaults every count to 0 rather than failing discovery.
+    const openCounts = await this.openPostingCounts(page.map((row) => row.id));
     return {
-      items: rows.slice(0, query.limit).map((row) => ({
+      items: page.map((row) => ({
         id: row.id,
         name: row.name,
         displayAddress:
           [row.addressLine, row.ward, row.city].filter(Boolean).join(', ') ||
           'Chưa cập nhật địa chỉ',
         avatarUrl: row.avatarUrl || null,
+        openPostingCount: openCounts.get(row.id) ?? 0,
       })),
       page: query.page,
       limit: query.limit,
       hasMore: rows.length > query.limit,
     };
+  }
+
+  /**
+   * Open-posting counts for a set of discovery stores. PUBLISHED, not deleted,
+   * not expired (end_date >= todayVN). Isolated and wrapped so a posting-side
+   * failure never breaks store discovery; every store defaults to 0.
+   */
+  private async openPostingCounts(
+    storeIds: string[],
+  ): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    if (!storeIds.length) return counts;
+    try {
+      const rows = await this.storeRepository.manager
+        .getRepository(JobPosting)
+        .createQueryBuilder('p')
+        .select('p.store_id', 'storeId')
+        .addSelect('COUNT(*)', 'count')
+        .where('p.store_id IN (:...storeIds)', { storeIds })
+        .andWhere('p.status = :status', { status: JobPostingStatus.PUBLISHED })
+        .andWhere('p.deleted_at IS NULL')
+        .andWhere('p.end_date >= :today', { today: vnDateString() })
+        .groupBy('p.store_id')
+        .getRawMany<{ storeId: string; count: string }>();
+      for (const row of rows) {
+        counts.set(row.storeId, Number(row.count) || 0);
+      }
+    } catch (error) {
+      this.logger.warn(
+        `[Discovery] open posting counts failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+    return counts;
   }
 
   async findExistingEmployeeCandidate(
@@ -3496,8 +3540,10 @@ export class StoresService {
           accountId: profile.accountId,
         })
         .andWhere('otherProfile.id != :profileId', { profileId })
-        .andWhere('otherProfile.employmentStatus != :terminated', {
-          terminated: EmploymentStatus.TERMINATED,
+        // Employed elsewhere blocks a restore; a pending application elsewhere
+        // does not (that store's accept is what refuses a double hire).
+        .andWhere('otherProfile.employmentStatus IN (:...employed)', {
+          employed: [...EMPLOYED_STATUSES],
         })
         .getExists();
       if (otherActiveProfile) throw this.employeeAttachConflict();

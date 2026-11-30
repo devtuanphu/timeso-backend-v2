@@ -2,6 +2,7 @@ import { Column, Entity, Index, JoinColumn, ManyToOne } from 'typeorm';
 import { BaseEntity } from '../../../common/entities/base.entity';
 import { Account } from '../../accounts/entities/account.entity';
 import { Store } from './store.entity';
+import { JobPosting } from './job-posting.entity';
 
 export enum JobApplicationStatus {
   PENDING = 'PENDING',
@@ -33,6 +34,10 @@ export enum JobApplicationStatus {
 })
 @Index('idx_job_applications_retention', ['reviewedAt'], {
   where: `"reviewed_at" IS NOT NULL AND "contact_redacted_at" IS NULL AND "deleted_at" IS NULL`,
+})
+// Applicant count per posting (owner cards): only rows tied to a live posting.
+@Index('idx_job_applications_posting', ['postingId'], {
+  where: `"posting_id" IS NOT NULL AND "deleted_at" IS NULL`,
 })
 export class JobApplication extends BaseEntity {
   @Column({ name: 'store_id', type: 'uuid' })
@@ -127,4 +132,30 @@ export class JobApplication extends BaseEntity {
   /** R1: the role's department at apply time (snapshot, see above). */
   @Column({ name: 'applied_department_id', type: 'uuid', nullable: true })
   appliedDepartmentId: string | null;
+
+  /**
+   * The real posting this application answered, when it was filed from a
+   * posting detail. FK with ON DELETE SET NULL (the application survives the
+   * posting being hard-deleted). Null for a store-level application and for
+   * builds released before postings existed. When present the server derived
+   * `applied_position_id`/`applied_department_id` from the posting, not the
+   * client.
+   */
+  @Column({ name: 'posting_id', type: 'uuid', nullable: true })
+  postingId: string | null;
+
+  // ON DELETE SET NULL: a hard-deleted posting clears the link but keeps the
+  // application and its `posting_title` snapshot. Postings are normally only
+  // soft-deleted, so this fires only for a manual/admin hard delete.
+  @ManyToOne(() => JobPosting, { onDelete: 'SET NULL', nullable: true })
+  @JoinColumn({ name: 'posting_id' })
+  posting?: JobPosting | null;
+
+  /**
+   * The posting title snapshotted at apply time, so the owner's inbox and
+   * notification can name the posting even after it is edited, closed, or
+   * deleted. varchar(200) mirrors `store_job_postings.title`.
+   */
+  @Column({ name: 'posting_title', type: 'varchar', length: 200, nullable: true })
+  postingTitle: string | null;
 }

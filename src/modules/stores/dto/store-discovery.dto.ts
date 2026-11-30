@@ -25,6 +25,11 @@ export interface StoreDiscoveryItemDto {
   name: string;
   displayAddress: string;
   avatarUrl: string | null;
+  /**
+   * Additive: PUBLISHED, non-expired, live postings the store currently has.
+   * Default 0 (also on any posting-side failure). Older owner builds ignore it.
+   */
+  openPostingCount: number;
 }
 
 export interface StoreDiscoveryPageDto {

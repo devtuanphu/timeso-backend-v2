@@ -1,0 +1,664 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { In, IsNull, Not, Repository } from 'typeorm';
+
+import { vnDateString } from '../../common/utils/vn-calendar';
+import {
+  JobPosting,
+  JobPostingStatus,
+  JobPostingWorkSchedule,
+} from './entities/job-posting.entity';
+import {
+  JobApplication,
+  JobApplicationStatus,
+} from './entities/job-application.entity';
+import { Store, StoreStatus } from './entities/store.entity';
+import { StoreRole } from './entities/store-role.entity';
+import { StoreDepartment } from './entities/store-department.entity';
+import {
+  ChangeJobPostingStatusDto,
+  CreateJobPostingDto,
+  JobPostingPageDto,
+  JobPostingView,
+  ListJobPostingsQueryDto,
+  ListOpenJobPostingsQueryDto,
+  OwnerJobPostingDto,
+  StaffJobPostingDto,
+  UpdateJobPostingDto,
+  WorkScheduleDto,
+} from './dto/job-posting.dto';
+
+/** Applications that occupy one of a posting's slots (F10: excludes REJECTED/CANCELLED). */
+const ACTIVE_APPLICATION_STATUSES = [
+  JobApplicationStatus.PENDING,
+  JobApplicationStatus.ACCEPTED,
+];
+
+/** The most live, non-deleted postings one store may hold (R5). */
+const MAX_POSTINGS_PER_STORE = 50;
+
+/**
+ * Status transitions the owner may make. Anything not listed (including any
+ * transition out of CLOSED, or back to DRAFT) is refused. A re-publish is
+ * PAUSED -> PUBLISHED.
+ */
+const ALLOWED_TRANSITIONS: Record<JobPostingStatus, JobPostingStatus[]> = {
+  [JobPostingStatus.DRAFT]: [JobPostingStatus.PUBLISHED, JobPostingStatus.CLOSED],
+  [JobPostingStatus.PUBLISHED]: [
+    JobPostingStatus.PAUSED,
+    JobPostingStatus.CLOSED,
+  ],
+  [JobPostingStatus.PAUSED]: [
+    JobPostingStatus.PUBLISHED,
+    JobPostingStatus.CLOSED,
+  ],
+  [JobPostingStatus.CLOSED]: [],
+};
+
+/**
+ * Real recruitment postings ("tin tuyển dụng").
+ *
+ * A separate service (like JobApplicationService): it owns only the posting
+ * and store repositories and resolves StoreRole/StoreDepartment/JobApplication
+ * through the posting repo's manager rather than widening the constructor.
+ * Owner writes are authorized here by current store ownership — never by
+ * `created_by_id` — and the controller's StoreOwnerOnlyGuard enforces the same
+ * on the decorated routes.
+ */
+@Injectable()
+export class JobPostingService {
+  constructor(
+    @InjectRepository(JobPosting)
+    private readonly postingRepository: Repository<JobPosting>,
+    @InjectRepository(Store)
+    private readonly storeRepository: Repository<Store>,
+  ) {}
+
+  private storeRoleRepository(): Repository<StoreRole> {
+    return this.postingRepository.manager.getRepository(StoreRole);
+  }
+
+  private departmentRepository(): Repository<StoreDepartment> {
+    return this.postingRepository.manager.getRepository(StoreDepartment);
+  }
+
+  private applicationRepository(): Repository<JobApplication> {
+    return this.postingRepository.manager.getRepository(JobApplication);
+  }
+
+  /** Local owner check: this service owns its own authorization. */
+  private async assertStoreOwner(
+    storeId: string,
+    ownerAccountId: string,
+  ): Promise<Store> {
+    const store = await this.storeRepository.findOne({
+      where: { id: storeId },
+      select: ['id', 'ownerAccountId', 'name', 'status'],
+    });
+    if (!store) throw new NotFoundException('Cửa hàng không tồn tại');
+    if (!ownerAccountId || store.ownerAccountId !== ownerAccountId) {
+      throw new ForbiddenException({
+        code: 'STORE_OWNER_REQUIRED',
+        message: 'Chỉ chủ cửa hàng mới được thực hiện thao tác này',
+      });
+    }
+    return store;
+  }
+
+  // ─── owner: write ─────────────────────────────────────────────────────────
+
+  async create(
+    storeId: string,
+    ownerAccountId: string,
+    dto: CreateJobPostingDto,
+  ): Promise<OwnerJobPostingDto> {
+    const store = await this.assertStoreOwner(storeId, ownerAccountId);
+
+    this.assertRanges(dto.salaryMin, dto.salaryMax, dto.startDate, dto.endDate);
+    const { positionName, departmentId, departmentName } =
+      await this.resolvePosition(storeId, dto.positionId);
+
+    // R5: count-then-insert. Two concurrent creates can momentarily reach 51;
+    // that is an accepted trade-off (no advisory lock for a soft cap).
+    // CLOSED postings are history, not live ads: counting them would block a
+    // store from posting again once it had closed 50 old ads over time.
+    const live = await this.postingRepository.count({
+      where: { storeId, status: Not(JobPostingStatus.CLOSED) },
+    });
+    if (live >= MAX_POSTINGS_PER_STORE) {
+      throw new ConflictException({
+        code: 'JOB_POSTING_LIMIT_REACHED',
+        message: `Mỗi cửa hàng chỉ được giữ tối đa ${MAX_POSTINGS_PER_STORE} tin tuyển dụng chưa đóng. Hãy đóng hoặc xoá bớt tin cũ.`,
+      });
+    }
+
+    const status = dto.status ?? JobPostingStatus.DRAFT;
+    if (status === JobPostingStatus.PUBLISHED) {
+      this.assertNotExpired(dto.endDate);
+    }
+
+    const saved = await this.postingRepository.save(
+      this.postingRepository.create({
+        storeId,
+        createdById: ownerAccountId,
+        title: dto.title,
+        positionId: dto.positionId,
+        positionName,
+        departmentId,
+        departmentName,
+        quantity: dto.quantity,
+        jobType: dto.jobType,
+        salaryMethod: dto.salaryMethod,
+        salaryMin: dto.salaryMin,
+        salaryMax: dto.salaryMax,
+        startDate: dto.startDate,
+        endDate: dto.endDate,
+        workSchedule: normalizeSchedule(dto.workSchedule),
+        description: dto.description,
+        minEducation: dto.minEducation ?? null,
+        minExperience: dto.minExperience ?? null,
+        status,
+        publishedAt: status === JobPostingStatus.PUBLISHED ? new Date() : null,
+      }),
+    );
+
+    return this.toOwnerItem(saved, store.name, 0);
+  }
+
+  async update(
+    storeId: string,
+    ownerAccountId: string,
+    postingId: string,
+    dto: UpdateJobPostingDto,
+  ): Promise<OwnerJobPostingDto> {
+    const store = await this.assertStoreOwner(storeId, ownerAccountId);
+    const posting = await this.loadOwned(storeId, postingId);
+
+    if (posting.status === JobPostingStatus.CLOSED) {
+      throw new ConflictException({
+        code: 'JOB_POSTING_CLOSED',
+        message: 'Tin tuyển dụng đã đóng, không thể chỉnh sửa.',
+      });
+    }
+
+    // Merge then re-validate: a partial edit must not leave an invalid pair
+    // (e.g. a new salaryMax below the untouched salaryMin).
+    const salaryMin = dto.salaryMin ?? posting.salaryMin;
+    const salaryMax = dto.salaryMax ?? posting.salaryMax;
+    const startDate = dto.startDate ?? posting.startDate;
+    const endDate = dto.endDate ?? posting.endDate;
+    this.assertRanges(salaryMin, salaryMax, startDate, endDate);
+
+    posting.salaryMin = salaryMin;
+    posting.salaryMax = salaryMax;
+    posting.startDate = startDate;
+    posting.endDate = endDate;
+    if (dto.title !== undefined) posting.title = dto.title;
+    if (dto.quantity !== undefined) posting.quantity = dto.quantity;
+    if (dto.jobType !== undefined) posting.jobType = dto.jobType;
+    if (dto.salaryMethod !== undefined) posting.salaryMethod = dto.salaryMethod;
+    if (dto.description !== undefined) posting.description = dto.description;
+    if (dto.minEducation !== undefined) {
+      posting.minEducation = dto.minEducation ?? null;
+    }
+    if (dto.minExperience !== undefined) {
+      posting.minExperience = dto.minExperience ?? null;
+    }
+    if (dto.workSchedule !== undefined) {
+      posting.workSchedule = normalizeSchedule(dto.workSchedule);
+    }
+    // Re-snapshot the position only if it actually changed.
+    if (dto.positionId !== undefined && dto.positionId !== posting.positionId) {
+      const resolved = await this.resolvePosition(storeId, dto.positionId);
+      posting.positionId = dto.positionId;
+      posting.positionName = resolved.positionName;
+      posting.departmentId = resolved.departmentId;
+      posting.departmentName = resolved.departmentName;
+    }
+
+    const saved = await this.postingRepository.save(posting);
+    const applicantCount = (await this.applicantCounts([saved.id])).get(saved.id) ?? 0;
+    return this.toOwnerItem(saved, store.name, applicantCount);
+  }
+
+  async changeStatus(
+    storeId: string,
+    ownerAccountId: string,
+    postingId: string,
+    dto: ChangeJobPostingStatusDto,
+  ): Promise<OwnerJobPostingDto> {
+    const store = await this.assertStoreOwner(storeId, ownerAccountId);
+    const posting = await this.loadOwned(storeId, postingId);
+
+    const target = dto.status;
+    if (!ALLOWED_TRANSITIONS[posting.status].includes(target)) {
+      throw new ConflictException({
+        code: 'JOB_POSTING_INVALID_TRANSITION',
+        message: 'Không thể chuyển trạng thái tin tuyển dụng như vậy.',
+      });
+    }
+    if (target === JobPostingStatus.PUBLISHED) {
+      this.assertNotExpired(posting.endDate);
+    }
+
+    const patch: Partial<JobPosting> = { status: target };
+    // published_at is stamped once, on the first time the posting goes live.
+    if (target === JobPostingStatus.PUBLISHED && !posting.publishedAt) {
+      patch.publishedAt = new Date();
+    }
+
+    // Conditional UPDATE guarding the current status: a concurrent status
+    // change (or soft delete) affects zero rows and is reported, never silently
+    // overwritten.
+    const result = await this.postingRepository.update(
+      { id: postingId, status: posting.status, deletedAt: IsNull() },
+      patch,
+    );
+    if (!result.affected) {
+      throw new ConflictException({
+        code: 'JOB_POSTING_INVALID_TRANSITION',
+        message: 'Trạng thái tin tuyển dụng vừa thay đổi, vui lòng tải lại.',
+      });
+    }
+
+    const fresh = await this.loadOwned(storeId, postingId);
+    const applicantCount = (await this.applicantCounts([postingId])).get(postingId) ?? 0;
+    return this.toOwnerItem(fresh, store.name, applicantCount);
+  }
+
+  async remove(
+    storeId: string,
+    ownerAccountId: string,
+    postingId: string,
+  ): Promise<{ id: string; deleted: true }> {
+    await this.assertStoreOwner(storeId, ownerAccountId);
+    await this.loadOwned(storeId, postingId);
+    await this.postingRepository.softDelete({ id: postingId, storeId });
+    return { id: postingId, deleted: true };
+  }
+
+  // ─── owner: read ──────────────────────────────────────────────────────────
+
+  /**
+   * C1: every live posting of a store the CALLER CURRENTLY OWNS, across stores.
+   * Scoped by `stores.owner_account_id`, not `created_by_id` — ownership is the
+   * authorization concept everywhere else, and a posting created by a previous
+   * owner still belongs to whoever owns the store now.
+   */
+  async listMine(
+    ownerAccountId: string,
+    query: ListJobPostingsQueryDto,
+  ): Promise<JobPostingPageDto<OwnerJobPostingDto>> {
+    if (!ownerAccountId) {
+      return { items: [], page: query.page, limit: query.limit, hasMore: false };
+    }
+    const builder = this.postingRepository
+      .createQueryBuilder('p')
+      .innerJoin(
+        Store,
+        's',
+        's.id = p.store_id AND s.owner_account_id = :owner AND s.deleted_at IS NULL',
+        { owner: ownerAccountId },
+      )
+      .where('p.deleted_at IS NULL');
+    applyViewFilter(builder, query.view);
+
+    const rows = await builder
+      .orderBy('p.updated_at', 'DESC')
+      .addOrderBy('p.id', 'DESC')
+      .offset((query.page - 1) * query.limit)
+      .limit(query.limit + 1)
+      .getMany();
+
+    const page = rows.slice(0, query.limit);
+    const storeNames = await this.storeNamesOf(
+      [...new Set(page.map((row) => row.storeId))],
+    );
+    return this.toOwnerPage(
+      page,
+      rows.length > query.limit,
+      query,
+      (storeId) => storeNames.get(storeId) ?? '',
+    );
+  }
+
+  async listForStore(
+    storeId: string,
+    ownerAccountId: string,
+    query: ListJobPostingsQueryDto,
+  ): Promise<JobPostingPageDto<OwnerJobPostingDto>> {
+    const store = await this.assertStoreOwner(storeId, ownerAccountId);
+    const builder = this.postingRepository
+      .createQueryBuilder('p')
+      .where('p.store_id = :storeId', { storeId })
+      .andWhere('p.deleted_at IS NULL');
+    applyViewFilter(builder, query.view);
+
+    const rows = await builder
+      .orderBy('p.updated_at', 'DESC')
+      .addOrderBy('p.id', 'DESC')
+      .offset((query.page - 1) * query.limit)
+      .limit(query.limit + 1)
+      .getMany();
+
+    const page = rows.slice(0, query.limit);
+    return this.toOwnerPage(
+      page,
+      rows.length > query.limit,
+      query,
+      () => store.name,
+    );
+  }
+
+  async getForOwner(
+    storeId: string,
+    ownerAccountId: string,
+    postingId: string,
+  ): Promise<OwnerJobPostingDto> {
+    const store = await this.assertStoreOwner(storeId, ownerAccountId);
+    const posting = await this.loadOwned(storeId, postingId);
+    const applicantCount = (await this.applicantCounts([postingId])).get(postingId) ?? 0;
+    return this.toOwnerItem(posting, store.name, applicantCount);
+  }
+
+  // ─── staff: read (open postings only) ─────────────────────────────────────
+
+  /**
+   * E6: any authenticated user may read, provided the store is ACTIVE and not
+   * soft-deleted (else 404). Only PUBLISHED, non-expired, live postings — the
+   * allowlist view, never the owner columns or the StoreRole coefficient.
+   */
+  async listOpenForStaff(
+    storeId: string,
+    query: ListOpenJobPostingsQueryDto,
+  ): Promise<JobPostingPageDto<StaffJobPostingDto>> {
+    await this.assertActiveStore(storeId);
+    const today = vnDateString();
+
+    const rows = await this.postingRepository
+      .createQueryBuilder('p')
+      .where('p.store_id = :storeId', { storeId })
+      .andWhere('p.status = :status', { status: JobPostingStatus.PUBLISHED })
+      .andWhere('p.deleted_at IS NULL')
+      .andWhere('p.end_date >= :today', { today })
+      .orderBy('p.published_at', 'DESC')
+      .addOrderBy('p.id', 'DESC')
+      .offset((query.page - 1) * query.limit)
+      .limit(query.limit + 1)
+      .getMany();
+
+    return {
+      items: rows.slice(0, query.limit).map((row) => this.toStaffItem(row)),
+      page: query.page,
+      limit: query.limit,
+      hasMore: rows.length > query.limit,
+    };
+  }
+
+  async getOpenForStaff(
+    storeId: string,
+    postingId: string,
+  ): Promise<StaffJobPostingDto> {
+    await this.assertActiveStore(storeId);
+    const posting = await this.postingRepository.findOne({
+      where: {
+        id: postingId,
+        storeId,
+        status: JobPostingStatus.PUBLISHED,
+      },
+    });
+    if (!posting || posting.endDate < vnDateString()) {
+      throw new NotFoundException({
+        code: 'JOB_POSTING_NOT_FOUND',
+        message: 'Tin tuyển dụng không tồn tại hoặc đã đóng.',
+      });
+    }
+    return this.toStaffItem(posting);
+  }
+
+  // ─── shared helpers ───────────────────────────────────────────────────────
+
+  private async assertActiveStore(storeId: string): Promise<void> {
+    const store = await this.storeRepository.findOne({
+      where: { id: storeId },
+      select: ['id', 'status'],
+    });
+    if (!store || store.status !== StoreStatus.ACTIVE) {
+      throw new NotFoundException('Cửa hàng không tồn tại');
+    }
+  }
+
+  /** Loads a live posting the owner's store owns, or 404. */
+  private async loadOwned(
+    storeId: string,
+    postingId: string,
+  ): Promise<JobPosting> {
+    const posting = await this.postingRepository.findOne({
+      where: { id: postingId, storeId },
+    });
+    if (!posting) {
+      throw new NotFoundException({
+        code: 'JOB_POSTING_NOT_FOUND',
+        message: 'Tin tuyển dụng không tồn tại.',
+      });
+    }
+    return posting;
+  }
+
+  /** Validates the position belongs to the store and is active; snapshots names. */
+  private async resolvePosition(
+    storeId: string,
+    positionId: string,
+  ): Promise<{
+    positionName: string;
+    departmentId: string | null;
+    departmentName: string | null;
+  }> {
+    const role = await this.storeRoleRepository().findOne({
+      where: { id: positionId, storeId, isActive: true },
+      select: ['id', 'name', 'departmentId'],
+    });
+    if (!role) {
+      throw new BadRequestException({
+        code: 'JOB_POSTING_POSITION_INVALID',
+        message: 'Vị trí tuyển dụng không hợp lệ.',
+      });
+    }
+    let departmentName: string | null = null;
+    if (role.departmentId) {
+      const dept = await this.departmentRepository().findOne({
+        where: { id: role.departmentId },
+        select: ['id', 'name'],
+      });
+      departmentName = dept?.name ?? null;
+    }
+    return {
+      positionName: role.name,
+      departmentId: role.departmentId ?? null,
+      departmentName,
+    };
+  }
+
+  private assertRanges(
+    salaryMin: number,
+    salaryMax: number,
+    startDate: string,
+    endDate: string,
+  ): void {
+    if (salaryMax < salaryMin || endDate < startDate) {
+      throw new BadRequestException({
+        code: 'JOB_POSTING_INVALID_RANGE',
+        message:
+          'Khoảng lương hoặc khoảng thời gian tuyển dụng không hợp lệ.',
+      });
+    }
+  }
+
+  private assertNotExpired(endDate: string): void {
+    if (endDate < vnDateString()) {
+      throw new BadRequestException({
+        code: 'JOB_POSTING_EXPIRED',
+        message: 'Tin tuyển dụng đã hết hạn, không thể đăng.',
+      });
+    }
+  }
+
+  /** One grouped count for a page of postings (no N+1). */
+  private async applicantCounts(
+    postingIds: string[],
+  ): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    if (!postingIds.length) return counts;
+    const rows = await this.applicationRepository()
+      .createQueryBuilder('a')
+      .select('a.posting_id', 'postingId')
+      .addSelect('COUNT(*)', 'count')
+      .where('a.posting_id IN (:...postingIds)', { postingIds })
+      .andWhere('a.status IN (:...statuses)', {
+        statuses: ACTIVE_APPLICATION_STATUSES,
+      })
+      .andWhere('a.deleted_at IS NULL')
+      .groupBy('a.posting_id')
+      .getRawMany<{ postingId: string; count: string }>();
+    for (const row of rows) {
+      counts.set(row.postingId, Number(row.count) || 0);
+    }
+    return counts;
+  }
+
+  private async storeNamesOf(
+    storeIds: string[],
+  ): Promise<Map<string, string>> {
+    const names = new Map<string, string>();
+    if (!storeIds.length) return names;
+    const stores = await this.storeRepository.find({
+      where: { id: In(storeIds) },
+      select: ['id', 'name'],
+    });
+    for (const store of stores) names.set(store.id, store.name);
+    return names;
+  }
+
+  private async toOwnerPage(
+    page: JobPosting[],
+    hasMore: boolean,
+    query: { page: number; limit: number },
+    storeNameOf: (storeId: string) => string,
+  ): Promise<JobPostingPageDto<OwnerJobPostingDto>> {
+    const counts = await this.applicantCounts(page.map((row) => row.id));
+    return {
+      items: page.map((row) =>
+        this.toOwnerItem(row, storeNameOf(row.storeId), counts.get(row.id) ?? 0),
+      ),
+      page: query.page,
+      limit: query.limit,
+      hasMore,
+    };
+  }
+
+  private isExpired(posting: JobPosting): boolean {
+    return (
+      posting.status === JobPostingStatus.PUBLISHED &&
+      posting.endDate < vnDateString()
+    );
+  }
+
+  private toOwnerItem(
+    posting: JobPosting,
+    storeName: string,
+    applicantCount: number,
+  ): OwnerJobPostingDto {
+    return {
+      id: posting.id,
+      storeId: posting.storeId,
+      storeName,
+      createdById: posting.createdById,
+      title: posting.title,
+      positionId: posting.positionId,
+      positionName: posting.positionName,
+      departmentId: posting.departmentId,
+      departmentName: posting.departmentName,
+      quantity: posting.quantity,
+      jobType: posting.jobType,
+      salaryMethod: posting.salaryMethod,
+      salaryMin: posting.salaryMin,
+      salaryMax: posting.salaryMax,
+      startDate: posting.startDate,
+      endDate: posting.endDate,
+      workSchedule: posting.workSchedule,
+      description: posting.description,
+      minEducation: posting.minEducation,
+      minExperience: posting.minExperience,
+      status: posting.status,
+      publishedAt: posting.publishedAt
+        ? posting.publishedAt.toISOString()
+        : null,
+      isExpired: this.isExpired(posting),
+      applicantCount,
+      createdAt: posting.createdAt.toISOString(),
+      updatedAt: posting.updatedAt.toISOString(),
+    };
+  }
+
+  private toStaffItem(posting: JobPosting): StaffJobPostingDto {
+    return {
+      id: posting.id,
+      storeId: posting.storeId,
+      title: posting.title,
+      positionName: posting.positionName,
+      departmentName: posting.departmentName,
+      quantity: posting.quantity,
+      jobType: posting.jobType,
+      salaryMethod: posting.salaryMethod,
+      salaryMin: posting.salaryMin,
+      salaryMax: posting.salaryMax,
+      startDate: posting.startDate,
+      endDate: posting.endDate,
+      workSchedule: posting.workSchedule,
+      description: posting.description,
+      minEducation: posting.minEducation,
+      minExperience: posting.minExperience,
+      publishedAt: posting.publishedAt
+        ? posting.publishedAt.toISOString()
+        : null,
+    };
+  }
+}
+
+/** Adds the R3 view filter to an owner list query builder. */
+function applyViewFilter(
+  builder: import('typeorm').SelectQueryBuilder<JobPosting>,
+  view: JobPostingView,
+): void {
+  if (view === 'draft') {
+    builder.andWhere('p.status = :draft', { draft: JobPostingStatus.DRAFT });
+  } else if (view === 'closed') {
+    builder.andWhere('p.status = :closed', { closed: JobPostingStatus.CLOSED });
+  } else {
+    builder.andWhere('p.status IN (:...active)', {
+      active: [JobPostingStatus.PUBLISHED, JobPostingStatus.PAUSED],
+    });
+  }
+}
+
+/** Strips the DTO class wrapper to the stored jsonb shape. */
+function normalizeSchedule(
+  schedule: WorkScheduleDto | undefined,
+): JobPostingWorkSchedule | null {
+  if (!schedule) return null;
+  return {
+    applySameTime: schedule.applySameTime,
+    days: [...schedule.days],
+    shifts: schedule.shifts.map((shift) => ({
+      name: shift.name,
+      startTime: shift.startTime,
+      endTime: shift.endTime,
+    })),
+  };
+}

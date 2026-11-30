@@ -115,6 +115,9 @@ import { ShiftEndWorkflowService } from './shift-end-workflow.service';
 import { JobApplication } from './entities/job-application.entity';
 import { JobApplicationService } from './job-application.service';
 import { JobApplicationController } from './job-application.controller';
+import { JobPosting } from './entities/job-posting.entity';
+import { JobPostingService } from './job-posting.service';
+import { JobPostingController } from './job-posting.controller';
 import {
   JobApplicationSelfieCleanupInterceptor,
   JobApplicationSelfieStorage,
@@ -254,6 +257,7 @@ import { StoresApproversController } from './controllers/stores-approvers.contro
       CronLock,
       ShiftEndWorkflow,
       JobApplication,
+      JobPosting,
       ActivityLog,
       OwnerNotificationSetting,
       OwnerNotificationLog,
@@ -288,6 +292,7 @@ import { StoresApproversController } from './controllers/stores-approvers.contro
     StoresPublicController,
     ShiftAggregationController,
     JobApplicationController,
+    JobPostingController,
     StoreActivityController,
     CustomShiftRequestController,
     PersonalScheduleController,
@@ -317,6 +322,7 @@ import { StoresApproversController } from './controllers/stores-approvers.contro
     ShiftEndWorkflowService,
     ShiftEndWorkflowProcessor,
     JobApplicationService,
+    JobPostingService,
     JobApplicationSelfieStorage,
     JobApplicationSelfieCleanupInterceptor,
     StoreAccessGuard,

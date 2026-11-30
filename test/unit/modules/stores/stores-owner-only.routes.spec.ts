@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common/constants';
 
 import { JobApplicationController } from '../../../../src/modules/stores/job-application.controller';
+import { JobPostingController } from '../../../../src/modules/stores/job-posting.controller';
 import { ShiftAggregationController } from '../../../../src/modules/stores/shift-aggregation.controller';
 import { STORE_OWNER_ONLY_KEY } from '../../../../src/modules/stores/guards/store-owner-only.decorator';
 import { StoreOwnerOnlyGuard } from '../../../../src/modules/stores/guards/store-owner-only.guard';
@@ -116,6 +117,7 @@ describe('owner-only route metadata', () => {
     ...STORE_ROUTE_CONTROLLERS.map((controller): [object] => [controller]),
     [ShiftAggregationController],
     [JobApplicationController],
+    [JobPostingController],
   ])('%p runs StoreOwnerOnlyGuard', (controller) => {
     const guards = Reflect.getMetadata(GUARDS_METADATA, controller) as unknown[];
     expect(guards).toContain(StoreOwnerOnlyGuard);
@@ -157,6 +159,24 @@ describe('owner-only route metadata', () => {
     expect(
       isOwnerOnly(ShiftAggregationController, 'getEmployeeScheduleGrid'),
     ).toBe(false);
+
+    // Job postings: owner-only on every write and on the owner reads; the
+    // cross-store "mine" list and the two staff open-read routes are delegated
+    // to the service (store ownership / store-active + published-only) and must
+    // stay undecorated, or the guard would refuse the staff app.
+    for (const handler of [
+      'create',
+      'listForStore',
+      'getForOwner',
+      'update',
+      'changeStatus',
+      'remove',
+    ]) {
+      expect(isOwnerOnly(JobPostingController, handler)).toBe(true);
+    }
+    for (const handler of ['listMine', 'listOpenForStaff', 'getOpenForStaff']) {
+      expect(isOwnerOnly(JobPostingController, handler)).toBe(false);
+    }
   });
 
   // H3: query/body storeId only proves the store on routes that opt in.

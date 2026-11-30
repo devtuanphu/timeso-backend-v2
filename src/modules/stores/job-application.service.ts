@@ -19,10 +19,12 @@ import {
   NotificationType,
 } from '../notifications/entities/notification.entity';
 import { NotificationsService } from '../notifications/notifications.service';
+import { vnDateString } from '../../common/utils/vn-calendar';
 import {
   JobApplication,
   JobApplicationStatus,
 } from './entities/job-application.entity';
+import { JobPosting, JobPostingStatus } from './entities/job-posting.entity';
 import {
   ApproverScopeService,
   RequestApproverType,
@@ -129,7 +131,13 @@ export class JobApplicationService {
 
   // ─── shared guards ────────────────────────────────────────────────────────
 
-  /** Mirrors the store-discovery gate: active account, not already employed. */
+  /**
+   * Mirrors the store-discovery gate: active account, not already employed.
+   *
+   * Employed means EMPLOYED_STATUSES, not "anything but terminated": every
+   * application opens a PENDING profile at its store, so the old test locked an
+   * applicant out of applying anywhere else the moment they applied once.
+   */
   private async assertEligibleApplicant(accountId: string) {
     const account = await this.accountsService.findById(accountId);
     if (!account || account.status !== AccountStatus.ACTIVE) {
@@ -141,8 +149,8 @@ export class JobApplicationService {
     const employed = await this.profileRepository
       .createQueryBuilder('profile')
       .where('profile.accountId = :accountId', { accountId })
-      .andWhere('profile.employmentStatus != :terminated', {
-        terminated: EmploymentStatus.TERMINATED,
+      .andWhere('profile.employmentStatus IN (:...employed)', {
+        employed: [...EMPLOYED_STATUSES],
       })
       .getExists();
     if (employed) {
@@ -179,6 +187,13 @@ export class JobApplicationService {
 
   private departmentRepository(): Repository<StoreDepartment> {
     return this.applicationRepository.manager.getRepository(StoreDepartment);
+  }
+
+  // Resolved through the application repo's manager, same reason as above:
+  // this service is wired positionally in several specs and widening the
+  // constructor has broken them before.
+  private jobPostingRepository(): Repository<JobPosting> {
+    return this.applicationRepository.manager.getRepository(JobPosting);
   }
 
   /**
@@ -342,7 +357,48 @@ export class JobApplicationService {
     // departments must not silently re-scope a historical application.
     let appliedPositionId: string | null = null;
     let appliedDepartmentId: string | null = null;
-    if (dto.appliedPositionId) {
+    let postingId: string | null = null;
+    let postingTitle: string | null = null;
+    if (dto.postingId) {
+      // E8 OVERRIDE: the posting is authoritative. Its position/department are
+      // snapshotted onto the application and any client `appliedPositionId` is
+      // ignored, so an applicant cannot answer a posting for one role while
+      // quietly recording another.
+      const posting = await this.jobPostingRepository().findOne({
+        where: { id: dto.postingId },
+        select: [
+          'id',
+          'storeId',
+          'status',
+          'endDate',
+          'positionId',
+          'departmentId',
+          'title',
+        ],
+      });
+      // findOne excludes soft-deleted postings: a deleted posting reads as 404.
+      if (!posting || posting.storeId !== storeId) {
+        throw new NotFoundException({
+          code: 'JOB_POSTING_NOT_FOUND',
+          message: 'Tin tuyển dụng không tồn tại.',
+        });
+      }
+      // Expiry is read-time against the Vietnam calendar day (F5), never the
+      // host clock.
+      if (
+        posting.status !== JobPostingStatus.PUBLISHED ||
+        posting.endDate < vnDateString()
+      ) {
+        throw new BadRequestException({
+          code: 'JOB_POSTING_NOT_OPEN',
+          message: 'Tin tuyển dụng đã đóng hoặc hết hạn.',
+        });
+      }
+      appliedPositionId = posting.positionId;
+      appliedDepartmentId = posting.departmentId ?? null;
+      postingId = posting.id;
+      postingTitle = posting.title;
+    } else if (dto.appliedPositionId) {
       const role = await this.storeRoleRepository().findOne({
         where: { id: dto.appliedPositionId, storeId, isActive: true },
         select: ['id', 'departmentId'],
@@ -373,6 +429,8 @@ export class JobApplicationService {
           selfiePath,
           appliedPositionId,
           appliedDepartmentId,
+          postingId,
+          postingTitle,
           status: JobApplicationStatus.PENDING,
         }),
       );
@@ -459,6 +517,12 @@ export class JobApplicationService {
       .where('application.storeId = :storeId', { storeId });
     if (query.status) {
       builder.andWhere('application.status = :status', { status: query.status });
+    }
+    // The owner's posting detail lists only that posting's applicants.
+    if (query.postingId) {
+      builder.andWhere('application.postingId = :postingId', {
+        postingId: query.postingId,
+      });
     }
 
     const rows = await builder
@@ -642,8 +706,17 @@ export class JobApplicationService {
       // while the applicant was already employed, so every retry then failed
       // with EMPLOYEE_REHIRE_REQUIRES_RESTORE and the application could never
       // be accepted again. Check first.
+      // Only an employed profile proves a hire. The applicant's own PENDING
+      // placeholder always exists here, so matching any profile turned every
+      // failed hire into a fake success: e.g. the person was hired elsewhere
+      // first, addEmployee refused, and this still marked the application
+      // ACCEPTED and told the applicant they got the job.
       const hired = await this.profileRepository.findOne({
-        where: { accountId: application.accountId, storeId },
+        where: {
+          accountId: application.accountId,
+          storeId,
+          employmentStatus: In([...EMPLOYED_STATUSES]),
+        },
         select: ['id', 'joinedAt'],
       });
 
@@ -1055,7 +1128,10 @@ export class JobApplicationService {
         title: 'Có nhân viên ứng tuyển',
         // Sanitised again here so a row written by an older build cannot put
         // control characters into the owner's notification or push payload.
-        content: `${sanitizeDisplayName(application.fullName) || 'Một ứng viên'} vừa gửi thông tin ứng tuyển vào ${storeName}.`,
+        // When the application answers a posting, name it (also sanitised).
+        content: application.postingTitle
+          ? `${sanitizeDisplayName(application.fullName) || 'Một ứng viên'} vừa ứng tuyển tin "${sanitizeDisplayName(application.postingTitle)}" tại ${storeName}.`
+          : `${sanitizeDisplayName(application.fullName) || 'Một ứng viên'} vừa gửi thông tin ứng tuyển vào ${storeName}.`,
         type: NotificationType.SYSTEM,
         priority: NotificationPriority.HIGH,
         actionUrl: OWNER_APPLICATIONS_ROUTE,
@@ -1496,6 +1572,8 @@ export class JobApplicationService {
         : null,
       appliedPositionName,
       appliedDepartmentName,
+      postingId: row.postingId ?? null,
+      postingTitle: row.postingTitle ?? null,
       formerEmployment,
     };
   }
