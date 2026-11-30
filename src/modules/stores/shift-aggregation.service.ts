@@ -13,11 +13,22 @@ import {
   type ShiftRequestInfo,
 } from './shift-request-info.utils';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, IsNull, LessThanOrEqual, MoreThan, MoreThanOrEqual, Not, Repository } from 'typeorm';
+import { In, IsNull, LessThanOrEqual, MoreThan, MoreThanOrEqual, Not, ObjectLiteral, Repository, SelectQueryBuilder } from 'typeorm';
+import { ACTIVITY_ACTIONS } from './activity-log.summary';
+import {
+  decodeRequestCursor,
+  encodeRequestCursor,
+  parseRequestLimit,
+  type RequestCursor,
+  type RequestHistoryItem,
+  type RequestHistoryResult,
+  type RequestStatus,
+} from './dto/request-history-item.dto';
 import {
   ShiftSlot,
   ShiftAssignment,
   ShiftAssignmentStatus,
+  ShiftSwapStatus,
   AttendanceStatus,
   WorkCycle,
   WorkCycleStatus,
@@ -347,6 +358,33 @@ export const activityHHmm = (value: unknown): string => {
   const text = String(value);
   const match = /^(\d{1,2}):(\d{2})/.exec(text);
   return match ? `${match[1].padStart(2, '0')}:${match[2]}` : text;
+};
+
+/** "HH:mm" from a time column value, or null when there is none. */
+export const requestHHmm = (value: unknown): string | null => {
+  const formatted = activityHHmm(value);
+  return formatted === '' ? null : formatted;
+};
+
+/** "YYYY-MM-DD" from a date column value, or null when there is none. */
+export const requestDateString = (value: unknown): string | null => {
+  if (value === null || value === undefined || value === '') return null;
+  return String(value).slice(0, 10);
+};
+
+/**
+ * Global order of the merged request list: created_at DESC then id DESC, both
+ * truncated to the millisecond so the JS side matches the SQL keyset exactly.
+ */
+export const compareRequestItems = (
+  a: { createdAt: string; id: string },
+  b: { createdAt: string; id: string },
+): number => {
+  const am = new Date(a.createdAt).getTime();
+  const bm = new Date(b.createdAt).getTime();
+  if (am !== bm) return bm - am;
+  if (a.id === b.id) return 0;
+  return a.id < b.id ? 1 : -1;
 };
 
 /**
@@ -2819,5 +2857,328 @@ export class ShiftAggregationService {
 
     // Sort by timestamp descending
     return activities.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+  }
+
+  // ── Request history ("Xin phép" hub) ────────────────────────────────────────
+
+  /**
+   * Keyset page of the employee's own requests, newest first, merging four
+   * tables. Read-only; the same auth and stint floor as getEmployeeActivities.
+   *
+   * Ordering is `created_at DESC, id DESC`, but truncated to the millisecond on
+   * BOTH sides (`date_trunc('milliseconds', …)` in SQL and `getTime()` in JS):
+   * a JS Date carries ms while Postgres stores µs, so a plain `created_at`
+   * cursor would silently skip a row sharing the cursor's millisecond but with
+   * different microseconds (see AM6). Each source fetches `limit + 1` rows so
+   * the merged top `limit` is exact and "has more" is detectable.
+   */
+  async getEmployeeRequestHistory(params: {
+    storeId: string;
+    employeeId: string;
+    limit?: string;
+    cursor?: string;
+    ownerAccountId: string;
+  }): Promise<RequestHistoryResult> {
+    const { storeId, employeeId } = params;
+    await this.assertEmployeeCalendarAccess(storeId, employeeId, params.ownerAccountId);
+
+    const limit = parseRequestLimit(params.limit);
+    const after: RequestCursor | null = params.cursor
+      ? decodeRequestCursor(params.cursor)
+      : null;
+    const take = limit + 1;
+
+    // Only the current stint of a rehired employee (same floor the owner views
+    // use): nothing created before it started is listed.
+    const stintProfile = await this.employeeProfileRepo.findOne({
+      where: { id: employeeId, storeId },
+      select: ['id', 'joinedAt'],
+    });
+    const floor = stintFloor(stintProfile?.joinedAt);
+
+    const sources = await Promise.all([
+      this.fetchLeaveRequests(storeId, employeeId, floor, after, take),
+      this.fetchBonusWorkRequests(storeId, employeeId, floor, after, take),
+      this.fetchShiftChangeRequests(storeId, employeeId, floor, after, take),
+      this.fetchShiftRegistrations(storeId, employeeId, floor, after, take),
+    ]);
+
+    const merged = sources.flat().sort(compareRequestItems);
+    const items = merged.slice(0, limit);
+    const nextCursor =
+      merged.length > limit && items.length === limit
+        ? encodeRequestCursor(new Date(items[limit - 1].createdAt), items[limit - 1].id)
+        : null;
+    return { items, nextCursor };
+  }
+
+  /**
+   * Apply the shared window to one source query: the stint floor, the keyset
+   * predicate (ms-truncated), the `created_at DESC, id DESC` order and the
+   * `limit + 1` cap. `alias` is the query's main alias; raw column names are
+   * used so the same shape fits every table.
+   */
+  private applyRequestWindow<T extends ObjectLiteral>(
+    qb: SelectQueryBuilder<T>,
+    alias: string,
+    floor: Date | null,
+    after: RequestCursor | null,
+    take: number,
+  ): SelectQueryBuilder<T> {
+    if (floor) {
+      qb.andWhere(`${alias}.created_at >= :reqFloor`, { reqFloor: floor });
+    }
+    if (after) {
+      qb.andWhere(
+        `(date_trunc('milliseconds', ${alias}.created_at) < :reqCursorAt` +
+          ` OR (date_trunc('milliseconds', ${alias}.created_at) = :reqCursorAt` +
+          ` AND ${alias}.id < :reqCursorId))`,
+        { reqCursorAt: after.createdAt, reqCursorId: after.id },
+      );
+    }
+    return qb
+      .orderBy(`date_trunc('milliseconds', ${alias}.created_at)`, 'DESC')
+      .addOrderBy(`${alias}.id`, 'DESC')
+      .limit(take);
+  }
+
+  private async fetchLeaveRequests(
+    storeId: string,
+    employeeId: string,
+    floor: Date | null,
+    after: RequestCursor | null,
+    take: number,
+  ): Promise<RequestHistoryItem[]> {
+    const qb = this.leaveRequestRepo
+      .createQueryBuilder('lr')
+      .where('lr.storeId = :storeId', { storeId })
+      .andWhere('lr.employeeProfileId = :employeeId', { employeeId });
+    this.applyRequestWindow(qb, 'lr', floor, after, take);
+    const rows = await qb.getMany();
+    return rows.map((lr) => {
+      let kind: RequestHistoryItem['kind'] = 'LEAVE';
+      let title = 'Xin nghỉ phép';
+      if (lr.type === LeaveType.LATE) {
+        kind = 'LATE';
+        title = 'Xin đi trễ';
+      } else if (lr.type === LeaveType.EARLY) {
+        kind = 'EARLY';
+        title = 'Xin về sớm';
+      } else if (lr.type === LeaveType.OVERTIME) {
+        kind = 'OVERTIME';
+        title = 'Xin tăng ca';
+      } else if (lr.type === LeaveType.SUDDEN) {
+        kind = 'LEAVE';
+        title = 'Xin nghỉ đột xuất';
+      }
+      return {
+        id: lr.id,
+        kind,
+        title,
+        date: requestDateString(lr.startDate),
+        status: lr.status as RequestStatus,
+        createdAt: lr.createdAt.toISOString(),
+        reason: lr.reason ?? null,
+        rejectionReason: lr.rejectionReason ?? null,
+        startTime: requestHHmm(lr.startTime),
+        endTime: requestHHmm(lr.endTime),
+        // Only a multi-day leave carries an end date (DTO: null when same day).
+        endDate: (() => {
+          const start = requestDateString(lr.startDate);
+          const end = requestDateString(lr.endDate);
+          return end && end !== start ? end : null;
+        })(),
+      };
+    });
+  }
+
+  private async fetchBonusWorkRequests(
+    storeId: string,
+    employeeId: string,
+    floor: Date | null,
+    after: RequestCursor | null,
+    take: number,
+  ): Promise<RequestHistoryItem[]> {
+    if (!this.bonusWorkRequestRepo) return [];
+    const qb = this.bonusWorkRequestRepo
+      .createQueryBuilder('bwr')
+      .where('bwr.storeId = :storeId', { storeId })
+      .andWhere('bwr.employeeProfileId = :employeeId', { employeeId });
+    this.applyRequestWindow(qb, 'bwr', floor, after, take);
+    const rows = await qb.getMany();
+    return rows.map((bwr) => {
+      // A bonus-work row tied to a shift (slot or assignment) is an overtime
+      // request ("Xin tăng ca"); a free-standing one is extra work ("Bổ sung
+      // công") — same split submitOvertimeRequest / BonusWorkScreen use.
+      const isOvertime = bwr.shiftAssignmentId != null || bwr.shiftSlotId != null;
+      return {
+        id: bwr.id,
+        kind: isOvertime ? 'OVERTIME' : 'BONUS_WORK',
+        title: isOvertime ? 'Xin tăng ca' : 'Bổ sung công',
+        date: requestDateString(bwr.requestDate),
+        status: bwr.status as RequestStatus,
+        createdAt: bwr.createdAt.toISOString(),
+        reason: bwr.reason ?? null,
+        rejectionReason: bwr.rejectionReason ?? null,
+        startTime: requestHHmm(bwr.startTime),
+        endTime: requestHHmm(bwr.endTime),
+        endDate: null,
+      };
+    });
+  }
+
+  private async fetchShiftChangeRequests(
+    storeId: string,
+    employeeId: string,
+    floor: Date | null,
+    after: RequestCursor | null,
+    take: number,
+  ): Promise<RequestHistoryItem[]> {
+    const qb = this.shiftChangeRequestRepo
+      .createQueryBuilder('scr')
+      .where('scr.storeId = :storeId', { storeId })
+      .andWhere('scr.employeeProfileId = :employeeId', { employeeId });
+    this.applyRequestWindow(qb, 'scr', floor, after, take);
+    const rows = await qb.getMany();
+    // Never map approvedById / approvedBy: the staff list carries no approver
+    // field (same strip as getShiftChangeRequestsByEmployee).
+    return rows.map((scr) => ({
+      id: scr.id,
+      kind: 'SHIFT_CHANGE' as const,
+      title: 'Đổi ca/ Thế ca',
+      date: requestDateString(scr.requestDate),
+      status: scr.status as RequestStatus,
+      createdAt: scr.createdAt.toISOString(),
+      reason: scr.reason ?? null,
+      rejectionReason: scr.rejectionReason ?? null,
+      startTime: null,
+      endTime: null,
+      endDate: null,
+    }));
+  }
+
+  /**
+   * Shift-assignment rows that are the employee's OWN registrations. An
+   * assignment row is a staff registration iff (AM1):
+   *   (a) it is still PENDING and no approved shift swap moved it, OR
+   *   (b) an approved/rejected registration log points at it, OR
+   *   (c) a single-slot created-log recorded its status as PENDING (covers a
+   *       registration later withdrawn; batch registration writes no per-row log).
+   * An approved ShiftSwap rewrites employee_id to the receiver WITHOUT touching
+   * the status, and a PENDING row can be swapped (createShiftSwap only refuses
+   * CANCELLED), so (a) excludes swapped rows and (b)/(c) require
+   * `subject_employee_profile_id = sa.employee_id`: a shift swapped into this
+   * employee never shows up as their "Đăng ký ca" (AM7). Owner-made assignments
+   * start APPROVED with no approve/reject log, so they are excluded.
+   */
+  private async fetchShiftRegistrations(
+    storeId: string,
+    employeeId: string,
+    floor: Date | null,
+    after: RequestCursor | null,
+    take: number,
+  ): Promise<RequestHistoryItem[]> {
+    const qb = this.shiftAssignmentRepo
+      .createQueryBuilder('sa')
+      .leftJoinAndSelect('sa.shiftSlot', 'slot')
+      .leftJoinAndSelect('slot.workShift', 'ws')
+      .leftJoin('slot.cycle', 'cycle')
+      .where('sa.employeeId = :employeeId', { employeeId })
+      .andWhere('cycle.storeId = :storeId', { storeId })
+      .andWhere('cycle.status IN (:...cycleStatuses)', {
+        cycleStatuses: [WorkCycleStatus.ACTIVE, WorkCycleStatus.EXPIRED],
+      })
+      .andWhere(
+        `(
+          (
+            sa.status::text = :regPending
+            AND NOT EXISTS (
+              SELECT 1 FROM shift_swaps sw
+              WHERE sw.from_assignment_id = sa.id
+                AND sw.status::text = :swapApproved
+            )
+          )
+          OR EXISTS (
+            SELECT 1 FROM activity_logs al
+            WHERE al.subject_employee_profile_id = sa.employee_id
+              AND al.resource_id = sa.id
+              AND al.action IN (:...regDecisionActions)
+          )
+          OR EXISTS (
+            SELECT 1 FROM activity_logs alc
+            WHERE alc.subject_employee_profile_id = sa.employee_id
+              AND alc.resource_id = sa.id
+              AND alc.action = :regCreatedAction
+              AND alc.params->>'status' = :regPending
+          )
+        )`,
+        {
+          regPending: ShiftAssignmentStatus.PENDING,
+          swapApproved: ShiftSwapStatus.APPROVED,
+          regDecisionActions: [
+            ACTIVITY_ACTIONS.SHIFT_REGISTRATION_APPROVED,
+            ACTIVITY_ACTIONS.SHIFT_REGISTRATION_REJECTED,
+          ],
+          regCreatedAction: ACTIVITY_ACTIONS.SHIFT_REGISTRATION_CREATED,
+        },
+      );
+    this.applyRequestWindow(qb, 'sa', floor, after, take);
+    const rows = await qb.getMany();
+    if (rows.length === 0) return [];
+
+    // A CANCELLED assignment is a REJECTED registration only if a reject log
+    // names it; a plain cancel (or a withdrawn PENDING) stays CANCELLED.
+    const cancelledIds = rows
+      .filter((sa) => sa.status === ShiftAssignmentStatus.CANCELLED)
+      .map((sa) => sa.id);
+    const rejectedIds = await this.findRejectedRegistrationIds(employeeId, cancelledIds);
+
+    return rows.map((sa) => {
+      const slot = sa.shiftSlot;
+      const ws = slot?.workShift;
+      let status: RequestStatus;
+      if (sa.status === ShiftAssignmentStatus.PENDING) {
+        status = 'PENDING';
+      } else if (sa.status === ShiftAssignmentStatus.CANCELLED) {
+        status = rejectedIds.has(sa.id) ? 'REJECTED' : 'CANCELLED';
+      } else {
+        // APPROVED | CONFIRMED | COMPLETED
+        status = 'APPROVED';
+      }
+      return {
+        id: sa.id,
+        kind: 'SHIFT_REGISTER' as const,
+        title: 'Đăng ký ca',
+        date: requestDateString(slot?.workDate ?? null),
+        status,
+        createdAt: sa.createdAt.toISOString(),
+        // sa.note is ambiguous (staff note OR approver reason), so never shown.
+        reason: null,
+        rejectionReason: null,
+        startTime: requestHHmm(slot?.startTime ?? ws?.startTime ?? null),
+        endTime: requestHHmm(slot?.endTime ?? ws?.endTime ?? null),
+        endDate: null,
+      };
+    });
+  }
+
+  /**
+   * Ids among `assignmentIds` that have a `shift_registration.rejected` log
+   * whose subject is this employee. Kept as a separate lookup (not a join) so
+   * the EXISTS can use the subject index.
+   */
+  private async findRejectedRegistrationIds(
+    employeeId: string,
+    assignmentIds: string[],
+  ): Promise<Set<string>> {
+    if (assignmentIds.length === 0) return new Set();
+    const rows: Array<{ resource_id: string }> = await this.shiftAssignmentRepo.manager.query(
+      `SELECT DISTINCT resource_id FROM activity_logs
+        WHERE action = $1
+          AND subject_employee_profile_id = $2
+          AND resource_id = ANY($3::uuid[])`,
+      [ACTIVITY_ACTIONS.SHIFT_REGISTRATION_REJECTED, employeeId, assignmentIds],
+    );
+    return new Set(rows.map((r) => r.resource_id));
   }
 }

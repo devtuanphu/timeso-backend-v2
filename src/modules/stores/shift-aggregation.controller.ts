@@ -153,4 +153,30 @@ export class ShiftAggregationController {
       ownerAccountId: user.userId,
     });
   }
+
+  /**
+   * GET /stores/:storeId/employees/:empId/requests
+   * Lịch sử yêu cầu ("Xin phép") của nhân viên: nghỉ phép, tăng ca / bổ sung
+   * công, đổi ca và đăng ký ca — gộp, phân trang keyset mới nhất trước.
+   *
+   * Dùng chung guard (JwtAuthGuard + StoreOwnerOnlyGuard pass-through, KHÔNG
+   * @StoreOwnerOnly) và cùng quyền assertEmployeeCalendarAccess như /activities:
+   * chủ cửa hàng xem bất kỳ ai, nhân viên chỉ xem của chính mình.
+   */
+  @Get(':storeId/employees/:empId/requests')
+  async getEmployeeRequests(
+    @Param('storeId') storeId: string,
+    @Param('empId') empId: string,
+    @Query('limit') limit: string,
+    @Query('cursor') cursor: string,
+    @GetUser() user: any,
+  ) {
+    return this.aggService.getEmployeeRequestHistory({
+      storeId,
+      employeeId: empId,
+      limit,
+      cursor,
+      ownerAccountId: user.userId,
+    });
+  }
 }
