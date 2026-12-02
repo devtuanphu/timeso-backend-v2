@@ -39,7 +39,12 @@ export interface EligibleChatPushDevice {
 }
 
 export type PushDeliveryEligibility =
-  | { eligible: true; expoPushToken: string }
+  | {
+      eligible: true;
+      expoPushToken: string;
+      platform: 'android' | 'ios';
+      pushCapabilities: string[];
+    }
   | { eligible: false; reason: string };
 
 @Injectable()
@@ -306,7 +311,9 @@ export class ChatAuthorizationService {
   ): Promise<PushDeliveryEligibility> {
     const executor = manager || this.memberRepository.manager;
     const rows = await executor.query(
-      `SELECT device.expo_push_token AS "expoPushToken"
+      `SELECT device.expo_push_token AS "expoPushToken",
+              device.platform AS "platform",
+              device.push_capabilities AS "pushCapabilities"
        FROM chat_group_members member
        JOIN chat_groups chat_group
          ON chat_group.id = member.group_id AND chat_group.deleted_at IS NULL
@@ -346,9 +353,23 @@ export class ChatAuthorizationService {
         delivery.senderAccountId,
       ],
     );
-    const token = rows[0]?.expoPushToken;
-    return typeof token === 'string' && token
-      ? { eligible: true, expoPushToken: token }
-      : { eligible: false, reason: 'DELIVERY_NO_LONGER_ELIGIBLE' };
+    const row = rows[0];
+    const token = row?.expoPushToken;
+    if (typeof token !== 'string' || !token) {
+      return { eligible: false, reason: 'DELIVERY_NO_LONGER_ELIGIBLE' };
+    }
+    // push_capabilities is a TypeORM simple-array (comma-joined text); parse the
+    // raw column into the ids the build declared on POST /devices/register.
+    const rawCapabilities = row.pushCapabilities;
+    const pushCapabilities =
+      typeof rawCapabilities === 'string' && rawCapabilities.length > 0
+        ? rawCapabilities.split(',').filter((value: string) => value.length > 0)
+        : [];
+    return {
+      eligible: true,
+      expoPushToken: token,
+      platform: row.platform === 'android' ? 'android' : 'ios',
+      pushCapabilities,
+    };
   }
 }

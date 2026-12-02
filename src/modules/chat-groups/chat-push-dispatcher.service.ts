@@ -5,6 +5,7 @@ import { DataSource, QueryRunner } from 'typeorm';
 
 import { DevicesService } from '../devices/devices.service';
 import { ExpoPushService, PushDeliveryResult } from '../push/expo-push.service';
+import { CHAT_BUBBLE_CAPABILITY } from '../push/push-capabilities';
 import { ChatAuthorizationService } from './chat-authorization.service';
 import { ChatMessageQueryService } from './chat-message-query.service';
 import {
@@ -189,6 +190,7 @@ export class ChatPushDispatcherService {
           ticketId: result.ticketId,
         });
         await this.persistKnownAccepted(runner, delivery.id);
+        this.dispatchCompanionBubble(delivery, eligibility, totalUnread);
         return;
       }
       const recorded = await this.recordResult(runner, delivery, result);
@@ -220,6 +222,59 @@ export class ChatPushDispatcherService {
         pushTokenFingerprint: delivery.expectedTokenFingerprint,
         registrationVersion: delivery.expectedRegistrationVersion,
       });
+    }
+  }
+
+  /**
+   * Best-effort companion data-only push for Android builds that bundle the
+   * chat-bubble native module (capability reported on POST /devices/register).
+   *
+   * Fired only after the real notification was accepted and its acknowledgement
+   * was persisted; skipped when persisting hit an ownership conflict (another
+   * claimant owns the row and sends its own pair). It is
+   * intentionally NOT awaited: sendDataNotification only initiates the HTTP call
+   * synchronously, so the advisory token lock and the 'processing' claim/lease
+   * are released by dispatch()'s finally block without waiting for the extra
+   * round-trip. It never touches a delivery row, is never retried, never logs
+   * the token, and can never throw out of the dispatcher (sync guard + the
+   * promise's own .catch). Dropping it only costs this one bubble; the real
+   * notification already succeeded.
+   */
+  private dispatchCompanionBubble(
+    delivery: ClaimedDelivery,
+    eligibility: {
+      expoPushToken: string;
+      platform: 'android' | 'ios';
+      pushCapabilities: string[];
+    },
+    totalUnread: number,
+  ): void {
+    try {
+      if (!this.isReady() || this.acknowledgementConflict) return;
+      if (eligibility.platform !== 'android') return;
+      if (!eligibility.pushCapabilities.includes(CHAT_BUBBLE_CAPABILITY)) return;
+      void this.expoPush
+        .sendDataNotification({
+          to: eligibility.expoPushToken,
+          // 'normal', not 'high': FCM may deprioritize an app whose high-priority
+          // messages do not end in a visible notification (this one only draws
+          // an overlay), which would also slow the real chat notifications.
+          // Normal data messages still arrive at once while the phone is in use;
+          // with the screen off they wait for the next Doze window.
+          priority: 'normal',
+          data: {
+            type: 'CHAT_BUBBLE',
+            version: 1,
+            groupId: delivery.groupId,
+            messageId: delivery.messageId,
+            sequence: delivery.sequence,
+            deliveryId: delivery.id,
+            unread: totalUnread,
+          },
+        })
+        .catch(() => undefined);
+    } catch {
+      // Companion bubble is best-effort; it must never affect delivery state.
     }
   }
 

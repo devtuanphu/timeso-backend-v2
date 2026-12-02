@@ -12,6 +12,18 @@ export interface PushMessage {
   channelId?: string;
 }
 
+/**
+ * A data-only push (no title/body/sound/badge/channelId). Expo/FCM then treats
+ * it as a *data* message, not a notification: it shows no tray entry and is
+ * handed to the app's background messaging handler. Used for the companion
+ * chat-bubble push; it must stay free of any user-visible field.
+ */
+export interface DataPushMessage {
+  to: string;
+  data: Record<string, unknown>;
+  priority?: 'default' | 'normal' | 'high';
+}
+
 export type PushDeliveryResult =
   | { outcome: 'accepted'; ticketId: string }
   | { outcome: 'retryable'; errorCode: string }
@@ -53,6 +65,24 @@ export class ExpoPushService {
 
   async sendDeviceNotification(
     message: PushMessage,
+  ): Promise<PushDeliveryResult> {
+    return this.sendPayload(message);
+  }
+
+  /**
+   * Send a data-only push. Same provider endpoint, request shape and result
+   * classification as sendDeviceNotification, but the body carries only
+   * {to, priority, data} so FCM delivers it silently. Additive: it does not
+   * change how any existing notification caller sends.
+   */
+  async sendDataNotification(
+    message: DataPushMessage,
+  ): Promise<PushDeliveryResult> {
+    return this.sendPayload(message);
+  }
+
+  private async sendPayload(
+    message: PushMessage | DataPushMessage,
   ): Promise<PushDeliveryResult> {
     try {
       const { response, payload } = await this.fetchJsonWithTimeout<{

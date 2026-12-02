@@ -6,8 +6,17 @@
 /** The build creates the Android channels 'shift-alerts' and 'shift-alerts-quiet'. */
 export const SHIFT_ALERT_CHANNELS_CAPABILITY = 'shift-alert-channels';
 
+/**
+ * The Android build bundles the chat-bubble native module, so it can turn a
+ * companion data-only chat push into a floating bubble while backgrounded. The
+ * backend uses this to decide whether to send that companion push (see
+ * chat-groups/chat-push-dispatcher.service.ts). iOS builds never report it.
+ */
+export const CHAT_BUBBLE_CAPABILITY = 'chat-bubble';
+
 export const KNOWN_PUSH_CAPABILITIES: readonly string[] = [
   SHIFT_ALERT_CHANNELS_CAPABILITY,
+  CHAT_BUBBLE_CAPABILITY,
 ];
 
 /** Android channels that only exist on builds with the capability above. */
