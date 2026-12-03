@@ -684,6 +684,20 @@ export class StoresSchedulingPart {
           status: status,
           note: assign.note,
           color: assign.shiftSlot.workShift.colorCode,
+          // Additive (chi tiết ca ở tab Lịch của app chủ; app cũ bỏ qua):
+          // giờ vào / ra thật (ISO, null khi chưa chấm) và số phút trễ / về
+          // sớm đã ghi nhận — đúng số dùng để tính phạt (đã trừ mức cho phép).
+          assignmentId: assign.id,
+          checkInTime: assign.checkInTime
+            ? new Date(assign.checkInTime).toISOString()
+            : null,
+          checkOutTime: assign.checkOutTime
+            ? new Date(assign.checkOutTime).toISOString()
+            : null,
+          isAutoCheckout: !!(assign.isAutoCheckout || assign.autoCheckoutReason),
+          lateMinutes: Number(assign.lateMinutes) || 0,
+          earlyMinutes: Number(assign.earlyMinutes) || 0,
+          workedMinutes: Number(assign.workedMinutes) || 0,
         });
       }
     });
