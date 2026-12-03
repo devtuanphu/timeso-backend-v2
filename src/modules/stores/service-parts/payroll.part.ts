@@ -3079,8 +3079,8 @@ export class StoresPayrollPart {
    * - `recordId`: ghi nhận tay — xoá mềm ghi nhận đó, giữ lý do;
    * - `assignmentId`: một lần của khoản tự động (đi muộn ca đó…) — bỏ lần đó;
    * - không có cả hai: cả dòng của khoản trong tháng (khoản tính cả tháng).
-   * Chỉ tháng này và phiếu lương chưa chốt (như ghi nhận tay); phiếu lương
-   * tính lại ngay. Gửi lại cùng một lần: không thêm dòng, trả lần đã có.
+   * Tháng này hoặc tháng đã qua, miễn phiếu lương tháng đó chưa chốt (như
+   * sửa / xoá ghi nhận tay); phiếu lương tháng đó tính lại ngay. Gửi lại cùng một lần: không thêm dòng, trả lần đã có.
    */
   async createPayrollWaiver(
     this: StoresService,
@@ -3100,8 +3100,11 @@ export class StoresPayrollPart {
     const month = /^\d{4}-\d{2}$/.test(dto.month ?? '')
       ? vnMonthOfDateString(`${dto.month}-01`)
       : null;
-    if (!month || month.key !== vnMonthOf().key) {
-      throw new BadRequestException('Chỉ xoá được khoản của tháng này');
+    // Tháng đã qua cũng xoá được (chủ rà phạt cuối tháng / đầu tháng sau),
+    // miễn phiếu lương tháng đó chưa chốt — assertPayslipOpen ngay dưới.
+    // Tháng sau tháng này thì chưa có gì để xoá.
+    if (!month || month.key > vnMonthOf().key) {
+      throw new BadRequestException('Không xoá được khoản của tháng chưa tới');
     }
     await this.assertPayslipOpen(profile.id, month.key);
     const repo = this.dataSource.getRepository(EmployeePayrollWaiver);
