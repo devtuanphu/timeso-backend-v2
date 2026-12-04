@@ -110,20 +110,20 @@ export function manualAmountKindAllowed(code: string, category: string): boolean
 }
 
 /** Câu báo lỗi chung khi số tiền "Tuỳ chọn" không hợp lệ (dùng chung backend + app chủ). */
-export const MANUAL_AMOUNT_ERROR = 'Số tiền phải là bội của 10.000đ, từ 10.000đ đến 100.000.000đ';
+export const MANUAL_AMOUNT_ERROR = 'Số tiền phải là số nguyên từ 1đ đến 100.000.000đ';
 
 /**
- * Kiểm số tiền của một lần ghi nhận khoản "Tuỳ chọn": hợp lệ khi là SỐ NGUYÊN,
- * bội 10.000đ, từ 10.000đ tới MAX_MONEY. Thuần, không I/O — dùng chung ở server
- * (createPayrollRecord / updatePayrollRecord) và app chủ. Trả null nếu hợp lệ,
- * ngược lại trả MANUAL_AMOUNT_ERROR. `Number.isInteger` loại cả chuỗi
- * ('20000abc', '20000') và số thập phân (10000.5) vì chỉ số thật mới qua được.
+ * Kiểm số tiền của một lần ghi nhận khoản "Tuỳ chọn": hợp lệ khi là SỐ NGUYÊN
+ * từ 1đ tới MAX_MONEY. Chủ nhập tự do (vd 11.500đ đền một món) — không còn bắt
+ * bội 10.000đ. Thuần, không I/O — dùng ở server (createPayrollRecord /
+ * updatePayrollRecord) và cùng luật với app chủ. Trả null nếu hợp lệ, ngược lại
+ * MANUAL_AMOUNT_ERROR. `Number.isInteger` loại cả chuỗi ('20000abc', '20000')
+ * và số thập phân (10000.5) vì chỉ số thật mới qua được.
  */
 export function manualAmountError(value: unknown): string | null {
   return Number.isInteger(value) &&
-    (value as number) >= 10_000 &&
-    (value as number) <= MAX_MONEY &&
-    (value as number) % 10_000 === 0
+    (value as number) >= 1 &&
+    (value as number) <= MAX_MONEY
     ? null
     : MANUAL_AMOUNT_ERROR;
 }
@@ -316,7 +316,7 @@ export function normalizeRuleCalcConfig(
     }
     case 'MANUAL_AMOUNT': {
       // Tuỳ chọn: thiết lập KHÔNG giữ số tiền cố định — mỗi lần ghi nhận chủ tự
-      // nhập số tiền (bội 10.000đ, kiểm bằng manualAmountError ở createPayroll
+      // nhập số tiền (số nguyên dương, kiểm bằng manualAmountError ở createPayroll
       // Record). Bỏ qua mọi min/max/amount client có thể gửi kèm; chỉ còn đơn vị.
       out.unit = 'OCCURRENCE';
       break;

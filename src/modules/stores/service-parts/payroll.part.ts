@@ -1304,7 +1304,7 @@ export class StoresPayrollPart {
       );
     }
     // Khoản hiện tại "Tuỳ chọn": chủ BẮT BUỘC nhập số tiền mỗi lần, số đó phải
-    // là bội 10.000đ (manualAmountError). Thiếu / sai → 400 câu báo chung.
+    // là số nguyên dương (manualAmountError). Thiếu / sai → 400 câu báo chung.
     if (currentIsManual) {
       const amountError = manualAmountError(dto.amount);
       if (amountError) throw new BadRequestException(amountError);
@@ -1423,7 +1423,7 @@ export class StoresPayrollPart {
     }
     if (dto.amount != null) {
       if (isManual) {
-        // Tuỳ chọn: sửa số tiền được, nhưng phải là bội 10.000đ, từ 10.000đ.
+        // Tuỳ chọn: sửa số tiền được, số nguyên dương (manualAmountError).
         const amountError = manualAmountError(dto.amount);
         if (amountError) throw new BadRequestException(amountError);
       } else if (!acceptsRecordAmount(rule)) {
@@ -2440,8 +2440,10 @@ export class StoresPayrollPart {
     this: StoresService,
     storeId: string,
     month: VnMonth,
+    // Chỉ một nhân viên (điều chỉnh lương của người đó); bỏ trống = cả cửa hàng.
+    employeeProfileId?: string,
   ): Promise<number> {
-    const rows = await this.dataSource
+    const query = this.dataSource
       .getRepository(ShiftAssignment)
       .createQueryBuilder('sa')
       .leftJoinAndSelect('sa.shiftSlot', 'slot')
@@ -2453,8 +2455,11 @@ export class StoresPayrollPart {
       .andWhere('sa.status = :status', { status: ShiftAssignmentStatus.COMPLETED })
       .andWhere('sa.shiftEarnings IS NOT NULL')
       .andWhere('slot.workDate >= :monthStart', { monthStart: month.key })
-      .andWhere('slot.workDate < :monthEnd', { monthEnd: month.endExclusiveDate })
-      .getMany();
+      .andWhere('slot.workDate < :monthEnd', { monthEnd: month.endExclusiveDate });
+    if (employeeProfileId) {
+      query.andWhere('sa.employeeId = :employeeProfileId', { employeeProfileId });
+    }
+    const rows = await query.getMany();
     const byEmployee = new Map<string, ShiftAssignment[]>();
     for (const row of rows) {
       const list = byEmployee.get(row.employeeId) ?? [];
@@ -5291,7 +5296,6 @@ export class StoresPayrollPart {
       throw new BadRequestException('Tháng hiệu lực không hợp lệ');
     }
     const current = vnMonthOf();
-    const currentMonth = toMonthMarker(current);
     const effectiveMonth = toMonthMarker(effective);
 
     if (effective.key < current.key) {
@@ -5331,6 +5335,11 @@ export class StoresPayrollPart {
       reasonText = reason.name;
     }
 
+    // Giảm quá mức hiện tại: lương âm / 0đ sẽ làm lương các ca của tháng về 0.
+    if (!Number.isFinite(newSalary) || newSalary <= 0) {
+      throw new BadRequestException('Mức lương sau điều chỉnh phải lớn hơn 0đ');
+    }
+
     // 1. Tạo bản ghi lịch sử điều chỉnh
     const adjustment = this.salaryAdjustmentRepository.create({
       ...data,
@@ -5367,30 +5376,44 @@ export class StoresPayrollPart {
         : null,
     });
 
-    // 2. Nếu hiệu lực ngay tháng hiện tại -> Cập nhật Hợp đồng và Phiếu lương
+    // 2. Hiệu lực ngay tháng hiện tại -> cập nhật hợp đồng, rồi tính lại
+    //    phiếu lương tháng này theo mức mới (resolveRateForMonth đọc điều
+    //    chỉnh vừa lưu). Trước đây chỉ ghi baseSalary của phiếu: "Lương theo
+    //    giờ" đổi nhưng thực lãnh giữ số tính theo mức cũ, và phiếu đã duyệt /
+    //    đã trả cũng bị ghi đè. recomputeEmployeePayslipForWorkDate dùng cùng
+    //    khoá với ra ca và bỏ qua phiếu đã chốt. Tháng sau: cron ngày 1 dựng
+    //    lại phiếu tháng đó (resolveRateForMonth thấy điều chỉnh) — không
+    //    tính lại ở đây.
+    let recalculationFailed = false;
     if (effective.key === current.key) {
-      // Cập nhật Hợp đồng
-      const updateData: any = { salaryAmount: newSalary };
-      await this.contractRepository.update(activeContract.id, updateData);
-
-      // Cập nhật Phiếu lương tháng hiện tại (nếu đã được tạo)
-      const currentSalary = await this.employeeSalaryRepository.findOne({
-        where: {
+      await this.contractRepository.update(activeContract.id, {
+        salaryAmount: newSalary,
+      } as any);
+      try {
+        const outcome = await this.recomputeEmployeePayslipForWorkDate({
           employeeProfileId: profile.id,
-          month: currentMonth,
-        },
-      });
-
-      if (currentSalary) {
-        await this.employeeSalaryRepository.update(currentSalary.id, {
-          baseSalary: newSalary,
-          // Note: NetSalary should be recalculated if there's a hook,
-          // but usually it's calculated during final payroll processing.
+          storeId: profile.storeId,
+          workDate: current.key,
         });
+        // Tiền từng ca hiển thị (lịch, thu nhập nhân viên) theo mức mới — chỉ
+        // khi phiếu vừa được tính lại. Phiếu đã chốt ('protected') hoặc không
+        // tính lại ('skipped': nhân viên nghỉ dài hạn…) thì ca giữ số cũ để
+        // khớp với phiếu.
+        if (outcome === 'updated' || outcome === 'inserted') {
+          await this.repriceStoredShiftEarnings(profile.storeId, current, profile.id);
+        }
+      } catch (error) {
+        // Điều chỉnh đã lưu; lần ra ca / cron sau sẽ tính lại. Báo cho app
+        // (trường thêm) thay vì trả lỗi như thể chưa lưu.
+        recalculationFailed = true;
+        this.logger?.warn(
+          `Salary adjustment saved but payslip recompute failed for ${profile.id}: ${String(error)}`,
+        );
       }
     }
-
-    return savedAdjustment;
+    return recalculationFailed
+      ? Object.assign(savedAdjustment, { recalculationFailed })
+      : savedAdjustment;
   }
 
   /**
