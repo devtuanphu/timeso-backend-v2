@@ -13,6 +13,7 @@ import {
   Min,
   MinLength,
   ValidateNested,
+  IsUUID,
 } from 'class-validator';
 import { PayslipRowSign, PayslipRowUnit } from '../entities/store-payslip-row.entity';
 
@@ -69,6 +70,16 @@ export class PayslipExtraItemDto {
   @Min(0)
   @Max(1_000_000_000)
   amount: number;
+
+  /**
+   * "Áp dụng cho": null / [] = toàn cửa hàng; ids = chỉ các nhân viên này.
+   * Không gửi (app chủ bản cũ) = giữ phạm vi đang lưu của hàng cùng tên + dấu.
+   */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(500)
+  @IsUUID('all', { each: true })
+  employeeProfileIds?: string[] | null;
 }
 
 export class SavePayslipRowsDto {

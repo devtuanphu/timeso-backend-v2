@@ -57,6 +57,7 @@ import {
   WorkCycle,
   ShiftSlot,
   ShiftAssignment,
+  AttendanceStatus,
   ShiftSwap,
   WorkCycleStatus,
   ShiftAssignmentStatus,
@@ -136,7 +137,10 @@ import {
 import {
   resolveShiftBoundaries,
   assertShiftNotEnded,
+  calculateLateMinutes,
 } from '../attendance-time.utils';
+import { applyGrace, resolveAttendanceRules } from '../attendance-rules';
+import { StoreTimekeepingSetting } from '../entities/store-timekeeping-setting.entity';
 import { DEFAULT_ANDROID_CHANNEL } from '../../push/push-capabilities';
 
 /** Ca đang làm đổi giờ kết thúc: dài nhất 16 giờ từ giờ bắt đầu đang áp dụng. */
@@ -3964,6 +3968,8 @@ export class StoresSchedulingPart {
       note: result.note,
       // Chỉ đổi giờ kết thúc của ca đang làm (đã chấm công vào).
       endOnly: !!result.endOnly,
+      // Ca đã vào và giờ bắt đầu đổi: controller tính lại phiếu lương.
+      startChanged: 'startChanged' in result ? !!result.startChanged : false,
     };
   }
 
@@ -4002,15 +4008,33 @@ export class StoresSchedulingPart {
       adjustedEndAt: p.assignment.adjustedEndAt,
       shiftSlot: { workDate: p.workDate, startTime: p.slotStart, endTime: p.slotEnd },
     });
-    // Giờ bắt đầu gửi lên phải là giờ đang có (của khung, hoặc giờ vào đã
-    // duyệt đi trễ): đổi giờ bắt đầu sau khi đã vào ca là không được.
+    // Giờ bắt đầu gửi lên khác giờ đang có (của khung, hoặc giờ vào đã duyệt
+    // đi trễ) = chủ sửa giờ vào cho riêng người này: ghi adjustedStartAt (không
+    // đổi khung, khung có thể còn người khác), rồi tính lại phút trễ / trạng
+    // thái theo giờ mới và phiếu lương (controller) để thưởng / phạt theo kịp.
     const clock = (value: string | null | undefined) => String(value ?? '').slice(0, 5);
-    const startNow = [
-      clock(p.slotStart),
-      window.start ? vnClockHHmm(window.start) : '',
-    ];
-    if (!startNow.includes(clock(p.data.startTime))) {
-      throw onlyEnd('Đã chấm công vào: chỉ đổi được giờ kết thúc');
+    // So với giờ bắt đầu ĐANG ÁP DỤNG cho người này (app chủ — cả bản cũ — gửi
+    // effectiveStartTime khi ca đã vào). Không coi "giờ của khung" là không đổi:
+    // làm vậy thì chủ không đưa giờ vào riêng (vd. 12:10) về lại giờ khung 12:00.
+    // Ngoại lệ an toàn: ca có đơn đi trễ mà app gửi đúng giờ khung = bản app rất
+    // cũ chỉ sửa giờ kết thúc, không phải ý đổi giờ vào.
+    const sentStart = clock(p.data.startTime);
+    const effectiveStart = window.start ? vnClockHHmm(window.start) : clock(p.slotStart);
+    const legacySlotEcho = !!p.assignment.lateRequestId && sentStart === clock(p.slotStart);
+    const startChanged = sentStart !== effectiveStart && !legacySlotEcho;
+    if (startChanged && p.assignment.lateRequestId) {
+      // Đơn đi trễ đã duyệt giữ giờ bắt đầu riêng của nó: sửa đè sẽ lệch đơn.
+      throw new ConflictException({
+        code: 'ASSIGNMENT_HAS_LATE_REQUEST',
+        message: 'Ca đã có đơn đi trễ được duyệt, không đổi giờ bắt đầu được.',
+      });
+    }
+    const startClock = startChanged ? p.data.startTime : p.slotStart;
+    const newStart = startChanged
+      ? resolveShiftBoundaries(p.workDate, p.data.startTime, p.data.endTime).start
+      : window.start;
+    if (startChanged && !newStart) {
+      throw new BadRequestException('Giờ bắt đầu không hợp lệ');
     }
     const nowMs = Date.now();
     // Hết giờ kết thúc ĐANG ÁP DỤNG cho người này thì thôi (như ca đã qua). Ca đã
@@ -4022,16 +4046,16 @@ export class StoresSchedulingPart {
         message: 'Ca đã kết thúc, không thể chỉnh sửa',
       });
     }
-    // Giờ kết thúc mới theo khung (qua đêm nếu nhỏ hơn giờ bắt đầu khung).
+    // Giờ kết thúc mới (qua đêm nếu nhỏ hơn giờ bắt đầu đang áp dụng).
     const { end: newEnd } = resolveShiftBoundaries(
       p.workDate,
-      p.slotStart,
+      startClock,
       p.data.endTime,
     );
     if (!newEnd) throw new BadRequestException('Giờ kết thúc không hợp lệ');
     if (
       newEnd.getTime() <= nowMs ||
-      (window.start && newEnd.getTime() <= window.start.getTime())
+      (newStart && newEnd.getTime() <= newStart.getTime())
     ) {
       throw new BadRequestException(
         'Giờ kết thúc phải sau thời điểm hiện tại',
@@ -4040,8 +4064,8 @@ export class StoresSchedulingPart {
     // Giờ nhỏ hơn giờ bắt đầu khung được hiểu là sang hôm sau: gõ nhầm 07:00 cho
     // ca 08:00–17:00 thành ca 23 giờ. Ca làm không dài quá 16 giờ.
     if (
-      window.start &&
-      newEnd.getTime() - window.start.getTime() > MAX_CHECKED_IN_SHIFT_MS
+      newStart &&
+      newEnd.getTime() - newStart.getTime() > MAX_CHECKED_IN_SHIFT_MS
     ) {
       throw new BadRequestException('Ca làm không được dài quá 16 giờ');
     }
@@ -4068,7 +4092,7 @@ export class StoresSchedulingPart {
       p.storeId,
       p.assignment.employeeId,
       [p.workDate],
-      clock(p.slotStart),
+      clock(startClock),
       p.data.endTime,
       p.assignment.id,
     );
@@ -4084,9 +4108,25 @@ export class StoresSchedulingPart {
     }
     // Luôn ghi (kể cả khi trùng giờ kết thúc của khung) để applyAdjustedEnd
     // dời lịch kết thúc ca về đúng giờ này.
-    await manager.update(ShiftAssignment, p.assignment.id, {
-      adjustedEndAt: newEnd,
-    });
+    const updates: Partial<ShiftAssignment> = { adjustedEndAt: newEnd };
+    if (startChanged && newStart) {
+      updates.adjustedStartAt = newStart;
+      // Phút trễ theo giờ bắt đầu mới, cùng phép tính lúc chấm công vào (có
+      // trừ mức cho phép); trạng thái theo đó — quên chấm ra thì giữ nguyên.
+      const checkIn = p.assignment.checkInTime ? new Date(p.assignment.checkInTime) : null;
+      if (checkIn) {
+        const setting = await manager
+          .getRepository(StoreTimekeepingSetting)
+          .findOne({ where: { storeId: p.storeId } });
+        const rules = resolveAttendanceRules(setting);
+        const late = applyGrace(calculateLateMinutes(newStart, checkIn), rules, 'late');
+        updates.lateMinutes = late;
+        if (p.assignment.attendanceStatus !== AttendanceStatus.FORGOT_CHECKOUT) {
+          updates.attendanceStatus = late > 0 ? AttendanceStatus.LATE : AttendanceStatus.ON_TIME;
+        }
+      }
+    }
+    await manager.update(ShiftAssignment, p.assignment.id, updates);
     // Ghi chú đi kèm (ghi chú là của khung, như "Chỉnh sửa ca" vẫn lưu).
     if (p.note !== undefined) {
       await manager.update(ShiftSlot, p.slot.id, { note: p.note });
@@ -4097,6 +4137,8 @@ export class StoresSchedulingPart {
       workDate: p.workDate,
       note: p.note !== undefined ? p.note : (p.slot.note ?? null),
       endOnly: true,
+      // Additive: giờ bắt đầu đã đổi → controller tính lại phiếu lương.
+      startChanged,
     };
   }
 

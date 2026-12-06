@@ -70,6 +70,14 @@ export class StorePayslipRow extends BaseEntity {
   @Column({ type: 'varchar', length: 16, default: PayslipRowUnit.MONTH })
   unit: PayslipRowUnit;
 
+  /**
+   * "Áp dụng cho" of an extra line: only these employee profiles get it.
+   * NULL = the whole store (every row saved before this column existed).
+   * Built-in rows ignore it. Migration: scripts/migration_payslip_row_scope.sql.
+   */
+  @Column({ name: 'employee_profile_ids', type: 'uuid', array: true, nullable: true })
+  employeeProfileIds: string[] | null;
+
   @Column({ name: 'sort_order', type: 'int', default: 0 })
   sortOrder: number;
 

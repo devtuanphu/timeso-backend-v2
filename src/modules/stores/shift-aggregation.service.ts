@@ -182,6 +182,27 @@ export interface ShiftSlotEmployee {
   requests?: ShiftRequestInfo[];
 }
 
+/**
+ * Home chủ — thẻ "Vận hành & Hiệu suất" (GET shifts/operations-summary).
+ * Tỉ lệ là phần trăm 0..100 (1 chữ số thập phân), null khi chưa có mẫu.
+ */
+export interface OperationsSummaryResponse {
+  from: string;
+  to: string;
+  /** Lượt đã kết thúc có nhân viên tự chấm công ra / tổng lượt đã kết thúc (đã duyệt, không nghỉ phép). */
+  taskCompletionRate: number | null;
+  completedShifts: number;
+  dueShifts: number;
+  /** Lượt có late_minutes > 0 (đã trừ mức cho phép) / lượt có chấm công vào. */
+  lateRate: number | null;
+  lateShifts: number;
+  attendedShifts: number;
+  /** Giờ làm ngoài giờ ca: vào sớm + ra muộn (giờ, 1 chữ số thập phân). */
+  offPlanHours: number;
+  earlyArrivalHours: number;
+  overtimeHours: number;
+}
+
 export interface ShiftSummaryResponse {
   totalSalary: number;
   salaryChange: number;
@@ -761,6 +782,107 @@ export class ShiftAggregationService {
       hoursChange,
       totalShifts: current.totalShifts,
       totalLeaveEmployees: current.totalLeaveEmployees,
+    };
+  }
+
+  // ── 3b. Operations summary (Home chủ — Vận hành & Hiệu suất) ────────────
+
+  /**
+   * Chỉ đọc. Chu kỳ ACTIVE/EXPIRED như shifts/summary nhưng chỉ lượt đã duyệt
+   * (APPROVED/CONFIRMED/COMPLETED — bỏ chờ duyệt, từ chối, huỷ) và bỏ ca nghỉ
+   * phép đã duyệt. Đếm theo LƯỢT (nhân viên × ca), khác totalShifts (theo ca).
+   * - Hoàn thành: lượt đã hết giờ (theo giờ hiệu lực) mà nhân viên tự chấm
+   *   công ra; ca hệ thống tự đóng (quên chấm ra) không tính.
+   * - Đi trễ: lượt có chấm công vào mà late_minutes > 0 (đã trừ mức cho phép).
+   * - Ngoài kế hoạch: phút vào sớm + phút ra sau giờ kết thúc (tự ra ca do
+   *   quên chấm không tính), như lịch sử giờ ca (computeAttendanceDeltas).
+   */
+  async getOperationsSummary(params: {
+    storeId: string;
+    from: string;
+    to: string;
+    ownerAccountId: string;
+    now?: Date;
+  }): Promise<OperationsSummaryResponse> {
+    const { storeId, from, to } = params;
+    await this.assertOwnerStoreAccess(storeId, params.ownerAccountId);
+    this.requireDateRange(from, to);
+    const now = params.now ?? new Date();
+
+    const assignments = await this.shiftAssignmentRepo
+      .createQueryBuilder('sa')
+      .leftJoinAndSelect('sa.shiftSlot', 'slot')
+      .leftJoinAndSelect('slot.workShift', 'ws')
+      .leftJoin('slot.cycle', 'cycle')
+      .where('cycle.storeId = :storeId', { storeId })
+      .andWhere('cycle.status IN (:...cycleStatuses)', {
+        cycleStatuses: [WorkCycleStatus.ACTIVE, WorkCycleStatus.EXPIRED],
+      })
+      .andWhere('slot.workDate >= :from', { from })
+      .andWhere('slot.workDate <= :to', { to })
+      .andWhere('sa.status IN (:...statuses)', {
+        statuses: [
+          ShiftAssignmentStatus.APPROVED,
+          ShiftAssignmentStatus.CONFIRMED,
+          ShiftAssignmentStatus.COMPLETED,
+        ],
+      })
+      .getMany();
+    const effects = await this.loadShiftRequestEffects(
+      storeId,
+      assignments
+        .filter((a) => a.shiftSlot)
+        .map((assignment) => ({ assignment, slot: assignment.shiftSlot })),
+    );
+
+    let dueShifts = 0;
+    let completedShifts = 0;
+    let attendedShifts = 0;
+    let lateShifts = 0;
+    let earlyArrivalMinutes = 0;
+    let overtimeMinutes = 0;
+    for (const a of assignments) {
+      if (effects.get(a.id)?.onLeave) continue;
+      const autoCheckedOut = !!(a.isAutoCheckout || a.autoCheckoutReason);
+      const checkedOut = !!a.checkOutTime || a.status === ShiftAssignmentStatus.COMPLETED;
+      let ended = checkedOut;
+      try {
+        const { end } = effectiveWindowOf(a);
+        if (end && end.getTime() <= now.getTime()) ended = true;
+      } catch {
+        // Giờ ca không đọc được: chỉ tính khi đã chấm công ra.
+      }
+      if (ended) {
+        dueShifts += 1;
+        // Hệ thống tự đóng ca (quên chấm ra) không tính là hoàn thành.
+        if (checkedOut && !autoCheckedOut) completedShifts += 1;
+      }
+      if (!a.checkInTime) continue;
+      attendedShifts += 1;
+      // Trễ = số phút trễ đã ghi nhận lúc chấm công (đã trừ mức cho phép) —
+      // đúng số tính phạt và nhãn "đúng giờ / đi trễ" ở các màn khác.
+      if ((Number(a.lateMinutes) || 0) > 0) lateShifts += 1;
+      const deltas = attendanceDeltasOf(a);
+      if (!deltas) continue;
+      earlyArrivalMinutes += deltas.earlyArrivalMinutes;
+      overtimeMinutes += deltas.overtimeMinutes;
+    }
+
+    const percent = (part: number, whole: number) =>
+      whole > 0 ? Math.round((part / whole) * 1000) / 10 : null;
+    const hours = (minutes: number) => Math.round((minutes / 60) * 10) / 10;
+    return {
+      from,
+      to,
+      taskCompletionRate: percent(completedShifts, dueShifts),
+      completedShifts,
+      dueShifts,
+      lateRate: percent(lateShifts, attendedShifts),
+      lateShifts,
+      attendedShifts,
+      offPlanHours: hours(earlyArrivalMinutes + overtimeMinutes),
+      earlyArrivalHours: hours(earlyArrivalMinutes),
+      overtimeHours: hours(overtimeMinutes),
     };
   }
 

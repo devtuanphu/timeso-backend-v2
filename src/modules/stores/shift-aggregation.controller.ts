@@ -57,6 +57,21 @@ export class ShiftAggregationController {
   }
 
   /**
+   * GET /stores/:storeId/shifts/operations-summary?from=YYYY-MM-DD&to=YYYY-MM-DD
+   * Home chủ — "Vận hành & Hiệu suất": tỉ lệ hoàn thành ca, đi trễ, giờ ngoài kế hoạch.
+   */
+  @StoreOwnerOnly()
+  @Get(':storeId/shifts/operations-summary')
+  async getOperationsSummary(
+    @Param('storeId') storeId: string,
+    @Query('from') from: string,
+    @Query('to') to: string,
+    @GetUser() user: any,
+  ) {
+    return this.aggService.getOperationsSummary({ storeId, from, to, ownerAccountId: user.userId });
+  }
+
+  /**
    * GET /stores/:storeId/shifts/month-summary
    * Month summary (ca đủ/thiếu/thiếu nghiêm trọng)
    */

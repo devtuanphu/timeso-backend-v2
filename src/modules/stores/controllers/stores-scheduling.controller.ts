@@ -586,7 +586,7 @@ export class StoresSchedulingController {
   @ApiOperation({
     summary: 'Đổi giờ ca của một nhân viên',
     description:
-      'Ca chưa chấm công vào: đổi giờ / ngày; khung ca còn người khác thì tách nhân viên này sang khung mới cùng ngày. Ca đã chấm công vào (chưa ra): chỉ đổi giờ kết thúc, giờ bắt đầu / ngày giữ nguyên. Nhân viên nhận thông báo đổi giờ.',
+      'Ca chưa chấm công vào: đổi giờ / ngày; khung ca còn người khác thì tách nhân viên này sang khung mới cùng ngày. Ca đã chấm công vào (chưa ra): đổi được giờ bắt đầu (riêng người này — tính lại phút trễ và phiếu lương) và giờ kết thúc; ngày giữ nguyên. Nhân viên nhận thông báo đổi giờ.',
   })
   async updateAssignmentTime(
     @Param('assignmentId') assignmentId: string,
@@ -610,6 +610,17 @@ export class StoresSchedulingController {
             }`,
           ),
         );
+    }
+    // Giờ vào đổi sau khi đã chấm công vào: phút trễ vừa tính lại → phiếu lương
+    // (phạt đi trễ theo quy định) tính lại ngay.
+    if ((result as { startChanged?: boolean }).startChanged) {
+      await this.storesService.recomputePayslipOfAssignment(assignmentId).catch((error) =>
+        this.logger.error(
+          `[updateAssignmentTime] could not recompute the payslip of ${assignmentId}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        ),
+      );
     }
     return result;
   }

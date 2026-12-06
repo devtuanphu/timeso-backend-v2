@@ -210,13 +210,14 @@ export function summarizeMonthlyAttendance(
   // shiftMinutes: giờ theo lịch của ca đó (gốc "giờ của ca hôm đó").
   let shiftMinutesOfA = 0;
   let assignmentIdOfA: string | undefined;
-  const occur = (code: string, date: string, minutes: number) =>
+  const occur = (code: string, date: string, minutes: number, note?: string) =>
     (occurrences[code] ??= []).push({
       date,
       minutes,
       quantity: 1,
       shiftMinutes: shiftMinutesOfA,
       ...(assignmentIdOfA ? { assignmentId: assignmentIdOfA } : {}),
+      ...(note ? { note } : {}),
     });
 
   for (const a of assignments) {
@@ -237,7 +238,9 @@ export function summarizeMonthlyAttendance(
     totalEarlyMinutes += early;
     if (a.attendanceStatus === AttendanceStatus.FORGOT_CHECKOUT) {
       missedPunchCount += 1;
-      occur('MISSED_PUNCH', workDate, 0);
+      // Chỉ có một kiểu quên chấm công: quên chấm RA (không chấm vào = vắng,
+      // tính ở ABSENT). Ghi rõ trên từng lần để phiếu lương không mơ hồ.
+      occur('MISSED_PUNCH', workDate, 0, 'Quên chấm công ra');
     }
 
     if (a.status === ShiftAssignmentStatus.COMPLETED) {

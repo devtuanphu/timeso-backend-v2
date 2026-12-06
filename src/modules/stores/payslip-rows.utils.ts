@@ -34,6 +34,8 @@ export interface PayslipExtraItem {
   rate?: number;
   /** DAY / HOUR / SHIFT in a payslip snapshot: worked days / hours / shifts. */
   quantity?: number;
+  /** "Áp dụng cho": only these employee profiles; missing = the whole store. */
+  employeeProfileIds?: string[];
 }
 
 /** A stored / sent unit, MONTH when missing or unknown. */
@@ -58,7 +60,15 @@ export interface PayslipTemplateRowLike {
   unit?: PayslipRowUnit | string | null;
   sortOrder?: number | null;
   isActive?: boolean | null;
+  employeeProfileIds?: string[] | null;
 }
+
+/** A row's scope: the non-empty id list, or undefined for the whole store. */
+const scopeOf = (value: unknown): string[] | undefined => {
+  if (!Array.isArray(value)) return undefined;
+  const ids = value.filter((id): id is string => typeof id === 'string' && id.length > 0);
+  return ids.length ? ids : undefined;
+};
 
 const BUILTINS = Object.values(PayslipBuiltinRow) as PayslipBuiltinRow[];
 const toAmount = (value: unknown) => {
@@ -94,6 +104,7 @@ export function payslipRowsSnapshot(
       sign: toSign(row.sign),
       amount: toAmount(row.amount),
       unit: payslipRowUnitOf(row.unit),
+      ...(scopeOf(row.employeeProfileIds) ? { employeeProfileIds: scopeOf(row.employeeProfileIds) } : {}),
     });
   }
   return { labels, removed, items };
@@ -127,8 +138,33 @@ export function readPayslipRowsSnapshot(value: unknown): PayslipRowsSnapshot | n
           unit,
           ...(perUnit && item.rate !== undefined ? { rate: toAmount(item.rate) } : {}),
           ...(perUnit && Number.isFinite(quantity) && quantity >= 0 ? { quantity } : {}),
+          ...(scopeOf(item.employeeProfileIds)
+            ? { employeeProfileIds: scopeOf(item.employeeProfileIds) }
+            : {}),
         };
       }),
+  };
+}
+
+/**
+ * The template as it applies to one employee: extra lines scoped to other
+ * employees ("Áp dụng cho: Nhân viên được chọn") are left out. Lines without a
+ * scope apply to everyone.
+ */
+export function payslipRowsForEmployee(
+  snapshot: PayslipRowsSnapshot | null | undefined,
+  employeeProfileId: string,
+): PayslipRowsSnapshot | null {
+  if (!snapshot) return null;
+  return {
+    ...snapshot,
+    items: snapshot.items
+      .filter(
+        (item) => !item.employeeProfileIds?.length || item.employeeProfileIds.includes(employeeProfileId),
+      )
+      // Phiếu của một người được lưu và trả cho chính nhân viên: bỏ danh sách
+      // phạm vi để không lộ mã hồ sơ đồng nghiệp cùng bị áp hàng này.
+      .map(({ employeeProfileIds: _scope, ...item }) => item),
   };
 }
 

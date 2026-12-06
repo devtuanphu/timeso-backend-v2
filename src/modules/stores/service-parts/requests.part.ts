@@ -755,6 +755,15 @@ export class StoresRequestsPart {
             'Payslip not refreshed after a late/early approval',
           );
         });
+      } else if (change?.phase === 'during') {
+        // Đã vào ca, chưa ra: số phút trễ vừa đổi (thường về 0) nên phạt "Đi
+        // muộn" trên phiếu đang mở phải bỏ ngay — trước đây chờ tới lúc ra ca
+        // nên chủ thấy thưởng / phạt chưa khớp suốt ca.
+        void this.recomputePayslipOfAssignment(change.assignmentId).catch(() => {
+          this.logger?.warn(
+            'Payslip not refreshed after an in-shift late/early approval',
+          );
+        });
       }
       const kind =
         leave.type === LeaveType.LATE

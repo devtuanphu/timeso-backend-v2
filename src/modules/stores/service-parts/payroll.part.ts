@@ -57,6 +57,7 @@ import {
   PAYSLIP_BUILTIN_DEFAULT_LABELS,
   payslipExtraTotals,
   payslipRowUnitOf,
+  payslipRowsForEmployee,
   payslipRowsSnapshot,
   readPayslipRowsSnapshot,
   type PayslipRowsSnapshot,
@@ -2203,12 +2204,49 @@ export class StoresPayrollPart {
       const repository = manager.getRepository(StorePayslipRow);
       // App chủ bản cũ không gửi `unit`: hàng cùng tên + dấu giữ cách tính
       // đang lưu, không bị lặng lẽ đổi thành "cố định / tháng".
-      const previousUnits = (await repository.find({ where: { storeId } }))
-        .filter((row) => row.builtinKey == null && row.isActive !== false)
-        .map((row) => ({
-          key: `${row.sign}:${String(row.label ?? '').trim()}`,
-          unit: payslipRowUnitOf(row.unit),
-        }));
+      const previousRows = (await repository.find({ where: { storeId } }))
+        .filter((row) => row.builtinKey == null && row.isActive !== false);
+      const previousUnits = previousRows.map((row) => ({
+        key: `${row.sign}:${String(row.label ?? '').trim()}`,
+        unit: payslipRowUnitOf(row.unit),
+      }));
+      // "Áp dụng cho" không gửi (app chủ bản cũ): giữ phạm vi đang lưu của hàng
+      // cùng tên + dấu, không lặng lẽ mở hàng riêng ra cho cả cửa hàng.
+      const previousScopes = previousRows.map((row) => ({
+        key: `${row.sign}:${String(row.label ?? '').trim()}`,
+        ids: Array.isArray(row.employeeProfileIds) && row.employeeProfileIds.length
+          ? row.employeeProfileIds
+          : null,
+      }));
+      // Chỉ nhận hồ sơ của chính cửa hàng này.
+      const requestedIds = [
+        ...new Set(items.flatMap((item) => (Array.isArray(item.employeeProfileIds) ? item.employeeProfileIds : []))),
+      ];
+      const storeProfileIds = new Set(
+        requestedIds.length
+          ? (
+              await manager.getRepository(EmployeeProfile).find({
+                where: { id: In(requestedIds), storeId },
+                select: ['id'],
+                withDeleted: true,
+              })
+            ).map((profile) => profile.id)
+          : [],
+      );
+      const scopeFor = (item: (typeof items)[number]): string[] | null => {
+        if (item.employeeProfileIds === undefined) {
+          const key = `${item.sign === PayslipRowSign.MINUS ? PayslipRowSign.MINUS : PayslipRowSign.PLUS}:${String(item.label).trim()}`;
+          const index = previousScopes.findIndex((row) => row.key === key);
+          return index < 0 ? null : previousScopes.splice(index, 1)[0].ids;
+        }
+        const ids = (item.employeeProfileIds ?? []).filter((id) => storeProfileIds.has(id));
+        if ((item.employeeProfileIds ?? []).length && !ids.length) {
+          throw new BadRequestException(
+            `"${String(item.label).trim()}": nhân viên được chọn không thuộc cửa hàng`,
+          );
+        }
+        return ids.length ? [...new Set(ids)] : null;
+      };
       const unitFor = (item: (typeof items)[number]): PayslipRowUnit => {
         if (item.unit) return payslipRowUnitOf(item.unit);
         const key = `${item.sign === PayslipRowSign.MINUS ? PayslipRowSign.MINUS : PayslipRowSign.PLUS}:${String(item.label).trim()}`;
@@ -2249,6 +2287,7 @@ export class StoresPayrollPart {
               : PayslipRowSign.PLUS,
           amount: Math.round(Number(item.amount) || 0),
           unit: unitFor(item),
+          employeeProfileIds: scopeFor(item),
           sortOrder: index + 1,
           isActive: true,
         });
@@ -2832,11 +2871,16 @@ export class StoresPayrollPart {
       otherDeductions: Number(p.otherDeductions) || 0,
       // Like the bonus / fine rules, the template only applies with a contract:
       // without one the stored payslip is a zero payslip (upsertEmployeePayslip).
+      // "Áp dụng cho": hàng tự thêm chỉ cho một số nhân viên thì bỏ ở phiếu
+      // của người khác.
       payslipRows: !p.contract
         ? null
-        : p.payslipRows !== undefined
-          ? p.payslipRows
-          : await this.loadPayslipTemplate(p.storeId, p.manager),
+        : payslipRowsForEmployee(
+            p.payslipRows !== undefined
+              ? p.payslipRows
+              : await this.loadPayslipTemplate(p.storeId, p.manager),
+            p.employeeProfileId,
+          ),
     });
     return {
       facts,
