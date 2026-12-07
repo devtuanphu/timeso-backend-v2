@@ -689,7 +689,11 @@ export class ShiftAggregationService {
       (a) => a.status !== ShiftAssignmentStatus.CANCELLED,
     );
 
-    response.estimatedTotalHours = Math.round(durationHours * activeAssignments.length * 10) / 10;
+    // Giờ ước tính cùng tập với calcSummary (bỏ đơn chờ duyệt), để khớp hoursChangePercent.
+    const scheduledCount = activeAssignments.filter(
+      (a) => a.status !== ShiftAssignmentStatus.PENDING,
+    ).length;
+    response.estimatedTotalHours = Math.round(durationHours * scheduledCount * 10) / 10;
     response.hoursChangePercent = prevDaySummary.totalHours > 0
       ? Math.round(((currentDaySummary.totalHours - prevDaySummary.totalHours) / prevDaySummary.totalHours) * 100)
       : 0;
@@ -2358,8 +2362,15 @@ export class ShiftAggregationService {
         })
         .andWhere('slot.workDate >= :from', { from })
         .andWhere('slot.workDate <= :to', { to })
-        .andWhere('sa.status != :cancelled', {
-          cancelled: ShiftAssignmentStatus.CANCELLED,
+        // Chỉ lượt đã được xếp/duyệt: đơn đăng ký ca còn chờ duyệt (PENDING) không
+        // phải người trên lịch — trước đây nó cộng vào "Giờ làm"/"Nhân viên" mà
+        // lương = 0, lệch với thẻ Vận hành và lịch nhân viên (07/12).
+        .andWhere('sa.status IN (:...scheduledStatuses)', {
+          scheduledStatuses: [
+            ShiftAssignmentStatus.APPROVED,
+            ShiftAssignmentStatus.CONFIRMED,
+            ShiftAssignmentStatus.COMPLETED,
+          ],
         })
         .getMany(),
       this.shiftSlotRepo
