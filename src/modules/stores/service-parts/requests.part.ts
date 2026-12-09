@@ -185,6 +185,40 @@ const normalizeLeaveDate = (raw: unknown): string => {
   return value;
 };
 
+/** 'YYYY-MM-DD' minus one calendar day, computed in UTC to avoid TZ drift. */
+const subtractOneCalendarDay = (iso: string): string => {
+  const d = new Date(
+    Date.UTC(
+      Number(iso.slice(0, 4)),
+      Number(iso.slice(5, 7)) - 1,
+      Number(iso.slice(8, 10)),
+    ),
+  );
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+};
+
+/**
+ * Item 13 compatibility shim. Legacy staff builds submit a multi-day leave with
+ * endDate = the return-to-work day (exclusive). New builds submit endDate = the
+ * last day off and set endDateInclusive. The backend treats end_date as the
+ * inclusive LAST day off everywhere (coverage SQL, scheduling, payroll,
+ * notification), so a legacy multi-day, non-shift request must be pulled back
+ * one day. Shift-based and single-day requests (LATE/EARLY/OVERTIME) are
+ * untouched.
+ */
+export function legacyLeaveEndDate(
+  startDate: string,
+  endDate: string,
+  shiftAssignmentId: string | null | undefined,
+  endDateInclusive: boolean,
+): string {
+  if (endDateInclusive) return endDate; // new build: already last day off
+  if (shiftAssignmentId) return endDate; // shift-based: single occurrence
+  if (endDate <= startDate) return endDate; // single day: nothing to subtract
+  return subtractOneCalendarDay(endDate);
+}
+
 /** "17:00:00" → "19:30:00" is 150; past midnight wraps; null when unknown. */
 const overtimeLengthMinutes = (
   start?: string | null,
@@ -1679,6 +1713,16 @@ export class StoresRequestsPart {
         data?.shiftAssignmentId,
       );
 
+      // Legacy staff builds send endDate = return day; correct it to the last
+      // day off before both the duplicate check and persistence so a legacy
+      // resubmit dedupes and the stored span is right.
+      const effectiveEndDate = legacyLeaveEndDate(
+        startDate,
+        endDate,
+        shiftAssignmentId,
+        data?.endDateInclusive === true || data?.endDateInclusive === 'true',
+      );
+
       // Late/Early/Absent screens in released builds submit twice (modal and
       // parent). An identical pending request is returned, not duplicated.
       const duplicate = await manager.findOne(EmployeeLeaveRequest, {
@@ -1686,7 +1730,7 @@ export class StoresRequestsPart {
           employeeProfileId: data.employeeProfileId,
           type,
           startDate,
-          endDate,
+          endDate: effectiveEndDate,
           status: LeaveRequestStatus.PENDING,
           shiftAssignmentId: shiftAssignmentId ?? IsNull(),
         },
@@ -1759,7 +1803,7 @@ export class StoresRequestsPart {
         employeeProfileId: data.employeeProfileId,
         type,
         startDate,
-        endDate,
+        endDate: effectiveEndDate,
         startTime: data.startTime,
         endTime: data.endTime,
         reason: data.reason,
@@ -3568,32 +3612,45 @@ export class StoresRequestsPart {
         autoCheckoutReason: null,
       } as any,
     );
-    const logs: AttendanceLog[] = [];
+    // attendance_logs có UNIQUE (shift_assignment_id, type): ca đã có giờ chấm
+    // thì SỬA bản ghi cũ, không thêm bản ghi mới (thêm → duplicate key → 500).
+    // Giữ ảnh / vị trí của lần chấm gốc làm bằng chứng; method = MANUAL cho biết
+    // giờ đã được đổi bằng đơn bổ sung.
+    const changes: { type: AttendanceLogType; timestamp: Date }[] = [];
     if (!oldIn || oldIn.getTime() !== checkIn.getTime()) {
-      logs.push(
-        manager.create(AttendanceLog, {
-          shiftAssignmentId: locked.id,
-          employeeProfileId: locked.employeeId,
-          storeId,
-          type: AttendanceLogType.CHECK_IN,
-          timestamp: checkIn,
-          method: AttendanceMethod.MANUAL,
-        }),
-      );
+      changes.push({ type: AttendanceLogType.CHECK_IN, timestamp: checkIn });
     }
     if (!oldOut || oldOut.getTime() !== checkOut.getTime()) {
-      logs.push(
-        manager.create(AttendanceLog, {
-          shiftAssignmentId: locked.id,
-          employeeProfileId: locked.employeeId,
-          storeId,
-          type: AttendanceLogType.CHECK_OUT,
-          timestamp: checkOut,
-          method: AttendanceMethod.MANUAL,
-        }),
-      );
+      changes.push({ type: AttendanceLogType.CHECK_OUT, timestamp: checkOut });
     }
-    if (logs.length) await manager.save(AttendanceLog, logs);
+    if (changes.length) {
+      const existing = await manager.find(AttendanceLog, {
+        where: { shiftAssignmentId: locked.id },
+      });
+      const toInsert: AttendanceLog[] = [];
+      for (const change of changes) {
+        const current = existing.find((log) => log.type === change.type);
+        if (current) {
+          await manager.update(
+            AttendanceLog,
+            { id: current.id },
+            { timestamp: change.timestamp, method: AttendanceMethod.MANUAL },
+          );
+        } else {
+          toInsert.push(
+            manager.create(AttendanceLog, {
+              shiftAssignmentId: locked.id,
+              employeeProfileId: locked.employeeId,
+              storeId,
+              type: change.type,
+              timestamp: change.timestamp,
+              method: AttendanceMethod.MANUAL,
+            }),
+          );
+        }
+      }
+      if (toInsert.length) await manager.save(AttendanceLog, toInsert);
+    }
     return { assignmentId: locked.id, slotId: slot.id, checkOut, workedMinutes };
   }
 

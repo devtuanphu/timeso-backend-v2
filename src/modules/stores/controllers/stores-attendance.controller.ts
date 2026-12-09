@@ -28,6 +28,7 @@ import { StoreResourceAccessGuard } from '../guards/store-resource-access.guard'
 import { StoreOwnerOnlyGuard } from '../guards/store-owner-only.guard';
 import { StoreOwnerOnly } from '../guards/store-owner-only.decorator';
 import { CreateWorkedTimeRuleDto } from '../dto/worked-time-rule.dto';
+import { RecordManualAttendanceDto } from '../dto/manual-attendance.dto';
 import { parseAttendanceCoordinate } from '../attendance-enforcement';
 import { GetUser } from '../../auth/decorators/get-user.decorator';
 import { StoreTimekeepingSettingDto } from '../dto/store-timekeeping-setting.dto';
@@ -234,33 +235,79 @@ export class StoresAttendanceController {
     // payslip recomputes, each taking the per-(store, month) payroll advisory
     // lock, which exhausted the DB pool and hung the whole backend.
     if (result.matched && !(result as { alreadyRecorded?: boolean }).alreadyRecorded) {
-      void this.shiftEndWorkflowService
-        .scheduleForAssignment(id)
-        .catch((error) =>
-          this.logger.error(
-            `[CheckIn] Unable to schedule shift-end workflow for ${id}: ${error instanceof Error ? error.message : String(error)}`,
-          ),
-        );
-      // Màn nhân viên của chủ (ca / đi trễ) đổi ngay khi chấm công vào; trước
-      // đây chỉ cập nhật sau job của chấm công ra.
-      // Phiếu lương cũng tính lại ngay (đi muộn bị trừ và báo nhân viên / chủ
-      // ngay lúc chấm công vào); hàm này làm mới cả bảng tổng hợp tháng.
-      void this.storesService
-        .recomputePayslipOfAssignment(id)
-        .catch((error) => {
-          this.logger.error(
-            `[CheckIn] Unable to recompute payslip for ${id}: ${error instanceof Error ? error.message : String(error)}`,
-          );
-          // Phiếu lương lỗi thì bảng tổng hợp vẫn phải đổi như trước.
-          return this.storesService.refreshMonthlySummaryOfAssignment(id);
-        })
-        .catch((error) =>
-          this.logger.error(
-            `[CheckIn] Unable to refresh monthly summary for ${id}: ${error instanceof Error ? error.message : String(error)}`,
-          ),
-        );
+      this.afterCheckInSideEffects(id);
     }
     return result;
+  }
+
+  /**
+   * Background work after a recorded check-in (face OR owner's manual punch):
+   * schedule the shift-end workflow and recompute the payslip. Shared so the
+   * manual route cannot drift from the face route — and so a duplicate submit,
+   * which never calls this, cannot fan the work out N times (the DB-pool
+   * incident: N shift-end workflows + N payslip recomputes each take the
+   * per-(store, month) payroll advisory lock and hung the backend).
+   */
+  private afterCheckInSideEffects(id: string): void {
+    void this.shiftEndWorkflowService
+      .scheduleForAssignment(id)
+      .catch((error) =>
+        this.logger.error(
+          `[CheckIn] Unable to schedule shift-end workflow for ${id}: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+      );
+    // Màn nhân viên của chủ (ca / đi trễ) đổi ngay khi chấm công vào; trước đây
+    // chỉ cập nhật sau job của chấm công ra. Phiếu lương cũng tính lại ngay;
+    // hàm này làm mới cả bảng tổng hợp tháng.
+    void this.storesService
+      .recomputePayslipOfAssignment(id)
+      .catch((error) => {
+        this.logger.error(
+          `[CheckIn] Unable to recompute payslip for ${id}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        // Phiếu lương lỗi thì bảng tổng hợp vẫn phải đổi như trước.
+        return this.storesService.refreshMonthlySummaryOfAssignment(id);
+      })
+      .catch((error) =>
+        this.logger.error(
+          `[CheckIn] Unable to refresh monthly summary for ${id}: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+      );
+  }
+
+  /**
+   * Background work after a recorded check-out (face OR owner's manual punch):
+   * complete the shift-end workflow and enqueue payroll. The job id
+   * `checkout-payroll-<id>` is reused as is, so a manual check-out and a (lost)
+   * face check-out never enqueue two competing payroll jobs for the same shift.
+   */
+  private afterCheckOutSideEffects(id: string): void {
+    void this.shiftEndWorkflowService
+      .markCompletedByEmployee(id)
+      .catch((error) =>
+        this.logger.error(
+          `[CheckOut] Unable to complete shift-end workflow for ${id}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        ),
+      );
+    void this.attendanceQueue
+      .add(
+        'process-checkout-payroll',
+        { assignmentId: id },
+        {
+          jobId: `checkout-payroll-${id}`,
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 1000 },
+          removeOnComplete: 1000,
+          removeOnFail: 1000,
+        },
+      )
+      .catch((error) => {
+        this.logger.error(
+          `[CheckOut] Unable to enqueue payroll for ${id}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
   }
 
   @Post('shift-assignments/:id/check-out')
@@ -304,35 +351,54 @@ export class StoresAttendanceController {
     // body but must not re-run the shift-end workflow or re-enqueue payroll;
     // same fan-out hazard as check-in above.
     if (result.matched && !(result as { alreadyRecorded?: boolean }).alreadyRecorded) {
-      // Unguarded, this was the only floating promise in the file without a
-      // handler; an unhandled rejection terminates the process by default on
-      // Node >= 15, on one of the hottest employee-facing routes.
-      void this.shiftEndWorkflowService
-        .markCompletedByEmployee(id)
-        .catch((error) =>
-          this.logger.error(
-            `[CheckOut] Unable to complete shift-end workflow for ${id}: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          ),
-        );
-      void this.attendanceQueue
-        .add(
-          'process-checkout-payroll',
-          { assignmentId: id },
-          {
-            jobId: `checkout-payroll-${id}`,
-            attempts: 3,
-            backoff: { type: 'exponential', delay: 1000 },
-            removeOnComplete: 1000,
-            removeOnFail: 1000,
-          },
-        )
-        .catch((error) => {
-          this.logger.error(
-            `[CheckOut] Unable to enqueue payroll for ${id}: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        });
+      this.afterCheckOutSideEffects(id);
+    }
+    return result;
+  }
+
+  @StoreOwnerOnly()
+  @Get(':id/attendance/accrued-pay')
+  @ApiOperation({
+    summary: 'Lương tạm tính đến hiện tại của từng lượt ca đã vào (tối đa 2 ngày)',
+  })
+  @ApiQuery({ name: 'from', example: '2026-12-09' })
+  @ApiQuery({ name: 'to', example: '2026-12-09' })
+  async getAccruedPay(
+    @Param('id') id: string,
+    @Query('from') from: string,
+    @Query('to') to: string,
+    @GetUser() user: any,
+  ) {
+    return this.storesService.getAccruedPay(id, from, to, user?.userId);
+  }
+
+  @StoreOwnerOnly()
+  @Post('shift-assignments/:id/attendance/manual')
+  @ApiOperation({
+    summary: 'Chủ chấm công hộ nhân viên (bù giờ vào / ra còn thiếu)',
+    description:
+      'Chỉ ghi lượt còn thiếu, không bao giờ ghi đè lượt đã có. Gửi lại đúng mốc = idempotent (alreadyRecorded), khác mốc = 409.',
+  })
+  async recordManualAttendance(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: RecordManualAttendanceDto,
+    @GetUser() user: any,
+  ) {
+    const result = await this.storesService.recordManualAttendance(
+      id,
+      { checkInAt: body.checkInAt, checkOutAt: body.checkOutAt },
+      user?.userId,
+    );
+    // A retry (`alreadyRecorded`) echoes the stored state but must NOT re-run
+    // background work — the same DB-pool hazard as the face routes. A check-out
+    // takes the check-out path (COMPLETED → payroll job); otherwise the
+    // check-in path.
+    if (!result.alreadyRecorded) {
+      if (result.recordedCheckOut) {
+        this.afterCheckOutSideEffects(id);
+      } else if (result.recordedCheckIn) {
+        this.afterCheckInSideEffects(id);
+      }
     }
     return result;
   }

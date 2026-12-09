@@ -14,6 +14,10 @@ export const ACTIVITY_ACTIONS = {
   CHECK_IN: 'attendance.check_in',
   CHECK_OUT: 'attendance.check_out',
 
+  // Chủ cửa hàng chấm công hộ nhân viên (bù lượt vào / ra còn thiếu).
+  MANUAL_CHECK_IN: 'attendance.manual_check_in',
+  MANUAL_CHECK_OUT: 'attendance.manual_check_out',
+
   SHIFT_REGISTRATION_CREATED: 'shift_registration.created',
   SHIFT_REGISTRATION_BATCH_CREATED: 'shift_registration.batch_created',
   SHIFT_REGISTRATION_APPROVED: 'shift_registration.approved',
@@ -297,6 +301,10 @@ export function renderActivitySummary(entry: ActivitySummaryInput): string {
       return `${actor} check-in ${describeShift(p)}${at('checkInAt')}${late}`;
     case A.CHECK_OUT:
       return `${actor} check-out ${describeShift(p)}${at('checkOutAt')}${early}`;
+    case A.MANUAL_CHECK_IN:
+      return `${actor} chấm công vào hộ ${subject} ${describeShift(p)}${at('checkInAt')}${late}`;
+    case A.MANUAL_CHECK_OUT:
+      return `${actor} chấm công ra hộ ${subject} ${describeShift(p)}${at('checkOutAt')}${early}`;
     case A.SHIFT_REGISTRATION_CREATED:
       return p.byOwner
         ? `${actor} xếp ${subject} vào ${describeShift(p)}`

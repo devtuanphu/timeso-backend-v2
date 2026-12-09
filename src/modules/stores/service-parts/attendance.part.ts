@@ -2,7 +2,9 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  ConflictException,
 } from '@nestjs/common';
+import { describeWorkDate } from '../../../common/utils/relative-day';
 import { findChainedNextAssignment } from '../shift-chain.utils';
 import {
   In,
@@ -21,7 +23,10 @@ import {
   EmploymentStatus,
   WorkingStatus,
 } from '../entities/employee-profile.entity';
-import { PaymentType } from '../entities/employee-contract.entity';
+import {
+  EmployeeContract,
+  PaymentType,
+} from '../entities/employee-contract.entity';
 import { WorkShift } from '../entities/work-shift.entity';
 import { LeaveRequestStatus } from '../entities/employee-leave-request.entity';
 import { currentStintSql } from '../employment-stint.utils';
@@ -41,7 +46,18 @@ import {
   StoreTimekeepingSettingDto,
 } from '../dto/store-timekeeping-setting.dto';
 import { WORK_SHIFT_TIME_MESSAGE } from '../dto/work-shift.dto';
-import { lockStoreShiftAvailability } from '../shift-availability-lock';
+import {
+  lockStoreShiftAvailability,
+  lockEmployeeWorkSupplement,
+} from '../shift-availability-lock';
+import {
+  pickDayOwnerAssignmentIds,
+  type PayrollAssignmentFact,
+} from '../payroll-calculation.utils';
+import {
+  NotificationType,
+  NotificationPriority,
+} from '../../notifications/entities/notification.entity';
 import { getTodayDateString } from '../shift-schedule.utils';
 import { parseVietnamShiftStart } from '../shift-reminder.utils';
 import {
@@ -2939,5 +2955,777 @@ export class StoresAttendancePart {
       })
       .getRawOne<{ total: string | number }>();
     return Number(raw?.total || 0);
+  }
+
+  /**
+   * "Chi phí lương (tạm tính)": pay accrued up to `now` for each assignment
+   * with a check-in in [from, to]. Read-only, an estimate.
+   *
+   * It never counts time not yet worked: a shift under way is paid only up to
+   * `now`, capped at the approved overtime end, with no early-leave grace credit
+   * for time still ahead (passing `end: null` while now < the shift end keeps
+   * `creditedWorkedMinutes` from crediting up to a shift end not yet reached).
+   *
+   * The app sums the items of its own business-day set, so the on-screen total
+   * always matches the list it shows. Only assignments with a check-in appear.
+   */
+  async getAccruedPay(
+    this: StoresService,
+    storeId: string,
+    from: string,
+    to: string,
+    ownerAccountId: string,
+    now: Date = new Date(),
+  ): Promise<{
+    asOf: string;
+    items: Array<{
+      assignmentId: string;
+      employeeId: string;
+      workedMinutes: number;
+      amount: number;
+      state: 'COMPLETED' | 'WORKING';
+    }>;
+  }> {
+    await this.assertOwnerStoreAccess(storeId, ownerAccountId);
+    const dateOnly = /^\d{4}-\d{2}-\d{2}$/;
+    if (!from || !to || !dateOnly.test(from) || !dateOnly.test(to)) {
+      throw new BadRequestException('Ngày không hợp lệ (YYYY-MM-DD)');
+    }
+    const startMs = Date.parse(`${from}T00:00:00Z`);
+    const endMs = Date.parse(`${to}T00:00:00Z`);
+    if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) {
+      throw new BadRequestException('Khoảng ngày không hợp lệ');
+    }
+    // At most two calendar days (one business day may span D and D+1).
+    if (endMs - startMs > 24 * 60 * 60 * 1000) {
+      throw new BadRequestException('Khoảng ngày tối đa là 2 ngày');
+    }
+
+    const assignments = await this.shiftAssignmentRepository
+      .createQueryBuilder('a')
+      .leftJoinAndSelect('a.shiftSlot', 'slot')
+      .leftJoinAndSelect('slot.workShift', 'ws')
+      .leftJoin('slot.cycle', 'cycle')
+      .where('cycle.storeId = :storeId', { storeId })
+      .andWhere('cycle.status IN (:...cycleStatuses)', {
+        cycleStatuses: [WorkCycleStatus.ACTIVE, WorkCycleStatus.EXPIRED],
+      })
+      .andWhere('slot.workDate >= :from', { from })
+      .andWhere('slot.workDate <= :to', { to })
+      .andWhere('a.status IN (:...statuses)', {
+        statuses: [
+          ShiftAssignmentStatus.CONFIRMED,
+          ShiftAssignmentStatus.COMPLETED,
+        ],
+      })
+      .andWhere('a.checkInTime IS NOT NULL')
+      .getMany();
+
+    if (!assignments.length) return { asOf: now.toISOString(), items: [] };
+
+    // Load per-store data once (no query per row).
+    const rules = resolveAttendanceRules(
+      await this.timekeepingSettingRepository
+        .findOne({ where: { storeId } })
+        .catch(() => null),
+    );
+    const workedTimeRules = await this.loadWorkedTimeRules(storeId);
+
+    const employeeIds = [...new Set(assignments.map((a) => a.employeeId))];
+    const profiles = await this.profileRepository.find({
+      where: { id: In(employeeIds), storeId },
+      relations: ['contracts'],
+    });
+    const contractOf = new Map<string, EmployeeContract | null>();
+    for (const profile of profiles) {
+      contractOf.set(
+        profile.id,
+        profile.contracts?.find((c) => c.isActive) ?? null,
+      );
+    }
+
+    // The shift that carries a MONTH salary, per employee per work date — a
+    // running shift is treated as COMPLETED (every row here has a check-in).
+    // Other shifts of that day earn 0 for a monthly contract.
+    const monthDayOwners = new Set<string>();
+    const byEmployee = new Map<string, ShiftAssignment[]>();
+    for (const a of assignments) {
+      const list = byEmployee.get(a.employeeId) ?? [];
+      list.push(a);
+      byEmployee.set(a.employeeId, list);
+    }
+    for (const list of byEmployee.values()) {
+      const facts: PayrollAssignmentFact[] = list.map((a) => ({
+        id: a.id,
+        workDate: String(a.shiftSlot?.workDate ?? '').slice(0, 10),
+        status: ShiftAssignmentStatus.COMPLETED,
+        checkInTime: a.checkInTime ?? null,
+      }));
+      for (const id of pickDayOwnerAssignmentIds(facts)) monthDayOwners.add(id);
+    }
+
+    const workingDaysCache = new Map<string, number>();
+    const standardWorkingDaysFor = async (month: VnMonth): Promise<number> => {
+      const cached = workingDaysCache.get(month.key);
+      if (cached !== undefined) return cached;
+      const days = await this.getStandardWorkingDays(storeId, month);
+      workingDaysCache.set(month.key, days);
+      return days;
+    };
+
+    const items: Array<{
+      assignmentId: string;
+      employeeId: string;
+      workedMinutes: number;
+      amount: number;
+      state: 'COMPLETED' | 'WORKING';
+    }> = [];
+
+    // Per-row helpers run sequentially (bounded by a 2-day window). A shift
+    // under way needs its approved overtime end, a per-row read. An unbounded
+    // Promise.all here once exhausted the DB pool.
+    for (const a of assignments) {
+      const slot = a.shiftSlot;
+      const workDate = String(slot?.workDate ?? '').slice(0, 10);
+      const checkedOut = !!a.checkOutTime;
+      const state: 'COMPLETED' | 'WORKING' = checkedOut
+        ? 'COMPLETED'
+        : 'WORKING';
+      const window = effectiveWindowOf(a);
+      const mode = resolveWorkedTimeMode(
+        workedTimeRules,
+        a.employeeId,
+        shiftStartKey(
+          workDate,
+          slot?.startTime || slot?.workShift?.startTime,
+        ) ?? '',
+      );
+
+      let workedMinutes: number;
+      if (checkedOut) {
+        workedMinutes = Number(a.workedMinutes || 0);
+      } else {
+        const paidUntil = await this.approvedOvertimeEnd(a.id, window.end, {
+          shiftSlotId: a.shiftSlotId,
+          employeeId: a.employeeId,
+        });
+        workedMinutes = creditedWorkedMinutes({
+          start: window.start,
+          // IMPORTANT: null while now < the shift end, so no unworked time is
+          // credited up to an end not yet reached; the real end once past.
+          end:
+            window.end && now.getTime() >= window.end.getTime()
+              ? window.end
+              : null,
+          checkIn: new Date(a.checkInTime as Date),
+          checkOut: now,
+          rules,
+          storedLateMinutes: a.lateMinutes,
+          paidUntil,
+          mode,
+          capAtPaidEnd: true,
+        });
+      }
+
+      let amount = 0;
+      // Checked out and already priced by the payroll job: use the stored
+      // per-shift figure verbatim (it already applies the MONTH day-owner rule).
+      if (checkedOut && a.shiftEarnings != null) {
+        amount = Math.round(Number(a.shiftEarnings));
+      } else {
+        const contract = contractOf.get(a.employeeId) ?? null;
+        // A missing contract gives 0 and never fails the request.
+        if (contract) {
+          const month = vnMonthOfDateString(workDate) ?? vnMonthOf(now);
+          const { rate: contractRate } = await this.resolveRateForMonth(
+            a.employeeId,
+            contract,
+            month,
+          );
+          const rate = await this.wageRateOfShift({
+            storeId,
+            employeeProfileId: a.employeeId,
+            paymentType: contract.paymentType,
+            contractRate: Number(contractRate) || 0,
+            workShiftId: slot?.workShiftId ?? null,
+            from: window.start,
+            to: window.end,
+          });
+          if (contract.paymentType === PaymentType.HOUR) {
+            amount =
+              calculateShiftEarnings({
+                paymentType: PaymentType.HOUR,
+                baseSalary: Number(rate) || 0,
+                hours: workedMinutes / 60,
+                referenceDate: workDate ? vnMiddayInstant(workDate) : now,
+              }) ?? 0;
+          } else {
+            const plannedMinutes =
+              window.start && window.end
+                ? (window.end.getTime() - window.start.getTime()) / 60_000
+                : 0;
+            const perShift =
+              calculateShiftEarnings({
+                paymentType: contract.paymentType,
+                baseSalary: Number(rate) || 0,
+                hours: plannedMinutes / 60,
+                referenceDate: workDate ? vnMiddayInstant(workDate) : now,
+                workingDaysInMonth: await standardWorkingDaysFor(month),
+                countsAsWorkedDay:
+                  contract.paymentType !== PaymentType.MONTH ||
+                  monthDayOwners.has(a.id),
+              }) ?? 0;
+            if (checkedOut) {
+              // Full per-shift amount, as payroll stores it.
+              amount = perShift;
+            } else {
+              const ratio =
+                plannedMinutes > 0
+                  ? Math.min(1, workedMinutes / plannedMinutes)
+                  : workedMinutes > 0
+                    ? 1
+                    : 0;
+              amount = Math.round(perShift * ratio);
+            }
+          }
+        }
+      }
+
+      items.push({
+        assignmentId: a.id,
+        employeeId: a.employeeId,
+        workedMinutes,
+        amount,
+        state,
+      });
+    }
+
+    return { asOf: now.toISOString(), items };
+  }
+
+  /**
+   * The owner records a MISSING check-in and/or check-out for an employee's
+   * shift. An existing punch is NEVER overwritten.
+   *
+   * Idempotency / conflict is decided FIRST, whatever the status, so a retry
+   * after a lost response returns the stored state with `alreadyRecorded: true`
+   * and runs no side effects; a different time for a stored punch is a 409. Only
+   * the punches still missing are written. The locks and the row-level write
+   * (only where a punch is NULL) make a concurrent self check-in on the same
+   * shift safe.
+   *
+   * Returns flags the controller uses to run the SAME after-commit background
+   * work as a face check-in / check-out (and no more — the DB-pool incident:
+   * one real punch then a burst of retries must not re-run that work N times).
+   */
+  async recordManualAttendance(
+    this: StoresService,
+    assignmentId: string,
+    body: { checkInAt?: string; checkOutAt?: string },
+    ownerAccountId: string,
+  ): Promise<{
+    assignmentId: string;
+    alreadyRecorded: boolean;
+    recordedCheckIn: boolean;
+    recordedCheckOut: boolean;
+    status: ShiftAssignmentStatus;
+    attendanceStatus: AttendanceStatus | null;
+    checkInTime: string | null;
+    checkOutTime: string | null;
+    lateMinutes: number;
+    earlyMinutes: number;
+    workedMinutes: number;
+  }> {
+    const requestedCheckIn = body.checkInAt ? new Date(body.checkInAt) : null;
+    const requestedCheckOut = body.checkOutAt
+      ? new Date(body.checkOutAt)
+      : null;
+    if (
+      (requestedCheckIn && Number.isNaN(requestedCheckIn.getTime())) ||
+      (requestedCheckOut && Number.isNaN(requestedCheckOut.getTime()))
+    ) {
+      throw new BadRequestException('Giờ chấm công không hợp lệ');
+    }
+    if (!requestedCheckIn && !requestedCheckOut) {
+      throw new BadRequestException('Cần nhập giờ vào và/hoặc giờ ra');
+    }
+
+    const assignment = await this.shiftAssignmentRepository.findOne({
+      where: { id: assignmentId },
+      relations: [
+        'shiftSlot',
+        'shiftSlot.workShift',
+        'shiftSlot.cycle',
+        'employee',
+      ],
+    });
+    if (!assignment) throw new NotFoundException('Shift assignment not found');
+    const storeId = assignment.shiftSlot?.cycle?.storeId;
+    // Re-check ownership against the slot's cycle store (the route guard already
+    // scoped it; this is defence in depth).
+    await this.assertOwnerStoreAccess(storeId ?? '', ownerAccountId);
+
+    const employeeId = assignment.employeeId;
+    const slot = assignment.shiftSlot;
+    const workDate = String(slot?.workDate ?? '').slice(0, 10);
+    const now = new Date();
+    const CLOCK_SKEW_MS = 60_000;
+    const sameMinute = (a: Date, b: Date) =>
+      Math.floor(a.getTime() / 60_000) === Math.floor(b.getTime() / 60_000);
+    const ALREADY_RECORDED = 'ATTENDANCE_ALREADY_RECORDED';
+
+    const rules = resolveAttendanceRules(
+      await this.timekeepingSettingRepository
+        .findOne({ where: { storeId } })
+        .catch(() => null),
+    );
+
+    const result = await this.dataSource.transaction(async (manager) => {
+      // Lock the employee first (serialises with supplement approvals), then the
+      // assignment row — the same order as approveWorkSupplement, so the two can
+      // never deadlock.
+      await lockEmployeeWorkSupplement(manager, employeeId);
+      const locked = await manager.findOne(ShiftAssignment, {
+        where: { id: assignmentId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!locked) throw new NotFoundException('Shift assignment not found');
+
+      const storedIn = locked.checkInTime
+        ? new Date(locked.checkInTime)
+        : null;
+      const storedOut = locked.checkOutTime
+        ? new Date(locked.checkOutTime)
+        : null;
+
+      // ── Idempotency / conflict FIRST, whatever the status ──
+      if (requestedCheckIn && storedIn && !sameMinute(requestedCheckIn, storedIn)) {
+        throw new ConflictException({
+          code: ALREADY_RECORDED,
+          message: 'Ca này đã có giờ vào, không thể ghi đè',
+        });
+      }
+      if (
+        requestedCheckOut &&
+        storedOut &&
+        !sameMinute(requestedCheckOut, storedOut)
+      ) {
+        throw new ConflictException({
+          code: ALREADY_RECORDED,
+          message: 'Ca này đã có giờ ra, không thể ghi đè',
+        });
+      }
+
+      const needCheckIn = !!requestedCheckIn && !storedIn;
+      const needCheckOut = !!requestedCheckOut && !storedOut;
+
+      if (!needCheckIn && !needCheckOut) {
+        // Everything requested is already stored: return the stored state with
+        // NO side effects.
+        return {
+          alreadyRecorded: true,
+          recordedCheckIn: false,
+          recordedCheckOut: false,
+          status: locked.status,
+          attendanceStatus: locked.attendanceStatus ?? null,
+          checkInTime: storedIn?.toISOString() ?? null,
+          checkOutTime: storedOut?.toISOString() ?? null,
+          lateMinutes: Number(locked.lateMinutes || 0),
+          earlyMinutes: Number(locked.earlyMinutes || 0),
+          workedMinutes: Number(locked.workedMinutes || 0),
+        };
+      }
+
+      // ── A punch remains to be written: validate the write ──
+      if (needCheckIn) {
+        if (locked.status !== ShiftAssignmentStatus.APPROVED) {
+          throw new BadRequestException(
+            'Ca này không ở trạng thái có thể chấm công vào',
+          );
+        }
+      } else if (needCheckOut) {
+        if (locked.status !== ShiftAssignmentStatus.CONFIRMED) {
+          throw new BadRequestException(
+            'Ca này không ở trạng thái có thể chấm công ra',
+          );
+        }
+      }
+
+      const effectiveInBase = storedIn ?? requestedCheckIn;
+      if (needCheckOut && !effectiveInBase) {
+        throw new BadRequestException('Phải có giờ vào trước khi chấm giờ ra');
+      }
+
+      // Approved leave covers the shift: never a manual punch.
+      if (
+        await isShiftCoveredByApprovedLeave(
+          manager,
+          employeeId,
+          workDate,
+          assignmentId,
+        )
+      ) {
+        throw new BadRequestException(
+          'Ca này đang có đơn nghỉ đã duyệt, không chấm công hộ được',
+        );
+      }
+      await this.assertPayslipOpen(employeeId, workDate, manager);
+
+      const window = effectiveWindowOf({
+        adjustedStartAt: locked.adjustedStartAt,
+        adjustedEndAt: locked.adjustedEndAt,
+        shiftSlot: slot,
+      });
+
+      // No punch after now; a value within the clock-skew window clamps to now,
+      // one further ahead is refused — a punch may never record unreached time.
+      const clampNotFuture = (value: Date, label: string): Date => {
+        if (value.getTime() > now.getTime() + CLOCK_SKEW_MS) {
+          throw new BadRequestException(`${label} không được ở trong tương lai`);
+        }
+        return value.getTime() > now.getTime() ? now : value;
+      };
+
+      const writeIn = needCheckIn
+        ? clampNotFuture(requestedCheckIn!, 'Giờ vào')
+        : null;
+      const writeOut = needCheckOut
+        ? clampNotFuture(requestedCheckOut!, 'Giờ ra')
+        : null;
+
+      const effectiveIn = writeIn ?? storedIn!;
+      const effectiveOut = writeOut ?? storedOut;
+
+      if (needCheckIn) {
+        const opensAt = checkInOpensAt(window.start, rules);
+        if (opensAt && effectiveIn.getTime() < opensAt.getTime()) {
+          throw new BadRequestException(
+            'Giờ vào sớm hơn thời điểm được phép chấm công',
+          );
+        }
+        if (window.end && effectiveIn.getTime() >= window.end.getTime()) {
+          throw new BadRequestException('Giờ vào phải trước khi ca kết thúc');
+        }
+      }
+      if (effectiveOut) {
+        if (effectiveOut.getTime() <= effectiveIn.getTime()) {
+          throw new BadRequestException('Giờ ra phải sau giờ vào');
+        }
+        if (
+          effectiveOut.getTime() - effectiveIn.getTime() >
+          24 * 60 * 60 * 1000
+        ) {
+          throw new BadRequestException(
+            'Giờ ra không được cách giờ vào quá 24 giờ',
+          );
+        }
+      }
+
+      // A shift ended but left open would be auto-closed as FORGOT_CHECKOUT
+      // within a minute; refuse a check-in with no check-out.
+      const willBeOpen = !effectiveOut;
+      if (willBeOpen && window.end && now.getTime() >= window.end.getTime()) {
+        throw new BadRequestException('Ca đã kết thúc, vui lòng nhập cả giờ ra');
+      }
+
+      // Leaving the shift open: the same "another shift in progress" refusal as
+      // a face check-in, run after the locks inside the transaction.
+      if (willBeOpen) {
+        const others = await manager.find(ShiftAssignment, {
+          where: {
+            employeeId,
+            id: Not(assignmentId),
+            status: ShiftAssignmentStatus.CONFIRMED,
+            checkOutTime: IsNull(),
+          },
+          relations: ['shiftSlot', 'shiftSlot.workShift'],
+        });
+        for (const other of others ?? []) {
+          const { end: otherEnd } = effectiveWindowOf(other);
+          if (!otherEnd || now.getTime() >= otherEnd.getTime()) continue;
+          const otherSlot = other.shiftSlot;
+          const range = `${String(
+            otherSlot?.startTime || otherSlot?.workShift?.startTime || '',
+          ).slice(0, 5)}–${String(
+            otherSlot?.endTime || otherSlot?.workShift?.endTime || '',
+          ).slice(0, 5)}`;
+          throw new BadRequestException({
+            code: ANOTHER_SHIFT_IN_PROGRESS_CODE,
+            message: `Nhân viên đang trong ca ${range} chưa kết thúc. Hãy chấm công ra ca đó trước.`,
+          });
+        }
+      }
+
+      // ── Compute the stored figures, the same maths as the face paths ──
+      const mode = await this.workedTimeModeFor(
+        storeId,
+        employeeId,
+        slot,
+        manager,
+      );
+      let lateMinutes = Number(locked.lateMinutes || 0);
+      if (needCheckIn) {
+        lateMinutes = applyGrace(
+          calculateLateMinutes(window.start, effectiveIn),
+          rules,
+          'late',
+        );
+      }
+      let earlyMinutes = Number(locked.earlyMinutes || 0);
+      let workedMinutes = Number(locked.workedMinutes || 0);
+      let attendanceStatus: AttendanceStatus =
+        lateMinutes > 0 ? AttendanceStatus.LATE : AttendanceStatus.ON_TIME;
+      let status = ShiftAssignmentStatus.CONFIRMED;
+
+      if (effectiveOut) {
+        const paidUntil = await this.approvedOvertimeEnd(
+          assignmentId,
+          window.end,
+          { shiftSlotId: locked.shiftSlotId, employeeId },
+          manager,
+        );
+        earlyMinutes = applyGrace(
+          calculateEarlyMinutes(window.end, effectiveOut),
+          rules,
+          'early',
+        );
+        workedMinutes = creditedWorkedMinutes({
+          start: window.start,
+          end: window.end,
+          checkIn: effectiveIn,
+          checkOut: effectiveOut,
+          rules,
+          storedLateMinutes: lateMinutes,
+          paidUntil,
+          mode,
+        });
+        attendanceStatus =
+          lateMinutes > 0 && earlyMinutes > 0
+            ? AttendanceStatus.LATE_AND_EARLY
+            : earlyMinutes > 0
+              ? AttendanceStatus.EARLY
+              : lateMinutes > 0
+                ? AttendanceStatus.LATE
+                : AttendanceStatus.ON_TIME;
+        status = ShiftAssignmentStatus.COMPLETED;
+      }
+
+      // Only the fields of the punches being written are set, so a stored punch
+      // (and an ABSENT status only where it is being replaced) is untouched.
+      const update: Partial<ShiftAssignment> = { attendanceStatus, status };
+      if (writeIn) {
+        update.checkInTime = writeIn;
+        update.lateMinutes = lateMinutes;
+      }
+      if (writeOut) {
+        update.checkOutTime = writeOut;
+        update.earlyMinutes = earlyMinutes;
+        update.workedMinutes = workedMinutes;
+        update.isAutoCheckout = false;
+        update.autoCheckoutReason = null;
+      }
+      await manager.update(
+        ShiftAssignment,
+        { id: assignmentId },
+        update as any,
+      );
+
+      // AttendanceLog (method MANUAL): only the types being written are inserted,
+      // so there is never a conflict on an existing punch's log.
+      const logs: AttendanceLog[] = [];
+      if (writeIn) {
+        logs.push(
+          manager.create(AttendanceLog, {
+            shiftAssignmentId: assignmentId,
+            employeeProfileId: employeeId,
+            storeId: storeId ?? '',
+            type: AttendanceLogType.CHECK_IN,
+            timestamp: writeIn,
+            method: AttendanceMethod.MANUAL,
+          }),
+        );
+      }
+      if (writeOut) {
+        logs.push(
+          manager.create(AttendanceLog, {
+            shiftAssignmentId: assignmentId,
+            employeeProfileId: employeeId,
+            storeId: storeId ?? '',
+            type: AttendanceLogType.CHECK_OUT,
+            timestamp: writeOut,
+            method: AttendanceMethod.MANUAL,
+          }),
+        );
+      }
+      if (logs.length) await manager.save(AttendanceLog, logs);
+
+      // Activity: actor owner, subject employee, shift + time, no free text.
+      if (writeIn) {
+        await this.logActivity(manager, {
+          storeId: storeId ?? null,
+          actorAccountId: ownerAccountId,
+          subjectEmployeeProfileId: employeeId,
+          action: ACTIVITY_ACTIONS.MANUAL_CHECK_IN,
+          resourceType: 'shift_assignment',
+          resourceId: assignmentId,
+          params: {
+            ...this.activityShiftParams(slot),
+            checkInAt: vnClockHHmm(writeIn),
+            lateMinutes,
+          },
+          idempotencyKey: `${ACTIVITY_ACTIONS.MANUAL_CHECK_IN}:${assignmentId}`,
+        });
+      }
+      if (writeOut) {
+        await this.logActivity(manager, {
+          storeId: storeId ?? null,
+          actorAccountId: ownerAccountId,
+          subjectEmployeeProfileId: employeeId,
+          action: ACTIVITY_ACTIONS.MANUAL_CHECK_OUT,
+          resourceType: 'shift_assignment',
+          resourceId: assignmentId,
+          params: {
+            ...this.activityShiftParams(slot),
+            checkOutAt: vnClockHHmm(writeOut),
+            earlyMinutes,
+          },
+          idempotencyKey: `${ACTIVITY_ACTIONS.MANUAL_CHECK_OUT}:${assignmentId}`,
+        });
+      }
+
+      return {
+        alreadyRecorded: false,
+        recordedCheckIn: !!writeIn,
+        recordedCheckOut: !!writeOut,
+        status,
+        attendanceStatus,
+        checkInTime: (writeIn ?? storedIn)?.toISOString() ?? null,
+        checkOutTime: (writeOut ?? storedOut)?.toISOString() ?? null,
+        lateMinutes,
+        earlyMinutes,
+        workedMinutes,
+      };
+    });
+
+    // ── After commit, only when something was recorded ──
+    if (
+      !result.alreadyRecorded &&
+      (result.recordedCheckIn || result.recordedCheckOut)
+    ) {
+      try {
+        // Backfilling an old shift must not mark someone idle while they are
+        // checked in to another one.
+        const stillWorking =
+          !result.recordedCheckOut ||
+          (await this.shiftAssignmentRepository.count({
+            where: {
+              employeeId,
+              id: Not(assignmentId),
+              status: ShiftAssignmentStatus.CONFIRMED,
+              checkOutTime: IsNull(),
+            },
+          })) > 0;
+        await this.profileRepository.update(employeeId, {
+          workingStatus: stillWorking
+            ? WorkingStatus.WORKING
+            : WorkingStatus.IDLE,
+        });
+      } catch (err) {
+        this.logger.warn(
+          `[ManualAttendance] workingStatus sync failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (storeId) {
+        if (result.recordedCheckIn && result.lateMinutes > 0) {
+          this.appendToDailyReport(
+            storeId,
+            'lateArrivals',
+            employeeId,
+            workDate,
+          );
+        }
+        if (result.recordedCheckOut && result.earlyMinutes > 0) {
+          this.appendToDailyReport(
+            storeId,
+            'earlyDepartures',
+            employeeId,
+            workDate,
+          );
+        }
+      }
+      // The owner did this: only reschedule the owner's own shift-ending alert
+      // (NOT afterAttendance, which would push "Nhân viên check-in" to them).
+      if (this.ownerNotificationService) {
+        void this.ownerNotificationService
+          .syncAssignments([assignmentId])
+          .catch(() => undefined);
+      }
+      // Tell the employee their punch was recorded. Best effort.
+      void this.notifyManualAttendance({
+        employeeId,
+        storeId: storeId ?? '',
+        assignmentId,
+        shiftName: slot?.workShift?.shiftName ?? null,
+        workDate,
+        checkInAt: result.recordedCheckIn ? result.checkInTime : null,
+        checkOutAt: result.recordedCheckOut ? result.checkOutTime : null,
+      });
+    }
+
+    return { assignmentId, ...result };
+  }
+
+  /** "Chủ cửa hàng đã chấm công hộ bạn" — best-effort employee notification. */
+  async notifyManualAttendance(
+    this: StoresService,
+    input: {
+      employeeId: string;
+      storeId: string;
+      assignmentId: string;
+      shiftName: string | null;
+      workDate: string;
+      checkInAt: string | null;
+      checkOutAt: string | null;
+    },
+  ): Promise<void> {
+    try {
+      const profile = await this.profileRepository.findOne({
+        where: { id: input.employeeId },
+        select: ['id', 'accountId'],
+      });
+      if (!profile?.accountId) return;
+      const times: string[] = [];
+      if (input.checkInAt)
+        times.push(`vào ${vnClockHHmm(new Date(input.checkInAt))}`);
+      if (input.checkOutAt)
+        times.push(`ra ${vnClockHHmm(new Date(input.checkOutAt))}`);
+      // Shift names often already start with "Ca".
+      const name = input.shiftName?.trim() || 'ca làm';
+      const shift = /^ca(\s|$)/i.test(name) ? name : `ca ${name}`;
+      const content = `Chủ cửa hàng đã chấm công hộ bạn ${shift} ${describeWorkDate(
+        input.workDate,
+      )}: ${times.join(', ')}.`;
+      await this.notificationsService.create({
+        accountId: profile.accountId,
+        storeId: input.storeId,
+        title: 'Đã được chấm công hộ',
+        content,
+        type: NotificationType.SHIFT_APPROVAL,
+        priority: NotificationPriority.NORMAL,
+        actionUrl: '/(home)/workshift',
+        metadata: {
+          type: 'MANUAL_ATTENDANCE',
+          assignmentId: input.assignmentId,
+          workDate: input.workDate,
+          workDates: [input.workDate],
+        },
+      } as any);
+    } catch (error) {
+      this.logger.warn(
+        `[ManualAttendance] employee notification failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   }
 }

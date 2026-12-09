@@ -388,6 +388,77 @@ const EMPLOYEE_SALARY_CLIENT_FIELDS = [
   'notes',
 ] as const;
 
+export interface RateAdjustmentRow {
+  /** date column; may arrive as Date or 'YYYY-MM-DD' */
+  effectiveMonth: Date | string;
+  createdAt: Date | string;
+  newSalary: number | string;
+  previousSalary: number | string;
+}
+
+/** First-of-month ISO key ('YYYY-MM-DD') for lexicographic month compare. */
+const rateMonthKey = (value: Date | string): string => {
+  if (value instanceof Date) {
+    const y = value.getUTCFullYear();
+    const m = `${value.getUTCMonth() + 1}`.padStart(2, '0');
+    return `${y}-${m}-01`;
+  }
+  // 'YYYY-MM-DD...' — first 7 chars are 'YYYY-MM'; normalise to first-of-month.
+  return `${String(value).slice(0, 7)}-01`;
+};
+
+/**
+ * Rate for a month X (item 8 money bug):
+ *  1. newSalary of the latest adjustment with effectiveMonth <= X
+ *     (ordered: latest effectiveMonth, then latest createdAt); else
+ *  2. previousSalary of the earliest adjustment with effectiveMonth > X
+ *     (ordered: earliest effectiveMonth, earliest createdAt); else
+ *  3. the contract's salary amount.
+ * `adjustment` is returned non-null only for an exact-month match (latest
+ * createdAt), independent of which branch set the rate, so the one caller that
+ * writes the adjustment back to the contract keeps its exact prior behaviour.
+ */
+export function selectRateForMonth<T extends RateAdjustmentRow>(
+  adjustments: T[],
+  monthKey: string,
+  contractSalary: number,
+): { rate: number; adjustment: T | null } {
+  const rows = (adjustments ?? []).map((a) => ({
+    row: a,
+    key: rateMonthKey(a.effectiveMonth),
+    created: new Date(a.createdAt).getTime(),
+  }));
+
+  const cmp = (
+    a: { key: string; created: number },
+    b: { key: string; created: number },
+  ): number => (a.key === b.key ? a.created - b.created : a.key < b.key ? -1 : 1);
+
+  const le = rows.filter((r) => r.key <= monthKey).sort(cmp);
+  const gt = rows.filter((r) => r.key > monthKey).sort(cmp);
+
+  let rate: number;
+  if (le.length > 0) {
+    rate = Number(le[le.length - 1].row.newSalary);
+  } else if (gt.length > 0) {
+    rate = Number(gt[0].row.previousSalary);
+  } else {
+    rate = contractSalary;
+  }
+
+  // Exact-month adjustment (latest createdAt), regardless of branch above.
+  const exact = rows
+    .filter((r) => r.key === monthKey)
+    .sort(cmp)
+    .map((r) => r.row);
+  const adjustment = exact.length > 0 ? exact[exact.length - 1] : null;
+
+  return {
+    rate: Number.isFinite(rate) ? rate : 0,
+    adjustment,
+  };
+}
+
 /**
  * StoresPayrollPart: payroll methods of StoresService, split out of stores.service.ts.
  * They still live on StoresService.prototype (applyClassParts), so DI, callers
@@ -2096,12 +2167,22 @@ export class StoresPayrollPart {
     const repository = manager
       ? manager.getRepository(SalaryAdjustment)
       : this.salaryAdjustmentRepository;
-    const adjustment = await repository.findOne({
-      where: { employeeProfileId, effectiveMonth: toMonthMarker(month) },
-      order: { createdAt: 'DESC' },
+    let rows = await repository.find({
+      where: { employeeProfileId },
+      order: { effectiveMonth: 'ASC', createdAt: 'ASC' },
     });
-    const rate = Number(
-      adjustment ? adjustment.newSalary : contract.salaryAmount,
+    // Bound adjustments to the active contract so a stale pre-renewal
+    // adjustment cannot override a renewed contract's salaryAmount.
+    const startKey = contract.startDate
+      ? (parseVnMonthInput(contract.startDate)?.key ?? null)
+      : null;
+    if (startKey) {
+      rows = rows.filter((r) => rateMonthKey(r.effectiveMonth) >= startKey);
+    }
+    const { rate, adjustment } = selectRateForMonth(
+      rows,
+      month.key,
+      Number(contract.salaryAmount),
     );
     return {
       rate: Number.isFinite(rate) ? rate : 0,

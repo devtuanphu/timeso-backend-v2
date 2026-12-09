@@ -1418,7 +1418,12 @@ export class StoresService {
   }
 
   async deleteTerminationReason(id: string) {
-    return this.terminationReasonRepository.delete(id);
+    // Soft delete: EmployeeProfile.terminationReasonId FK is onDelete SET NULL,
+    // so a hard delete would erase "why terminated" on already-terminated
+    // employees. getTerminationReasons filters isActive, so the reason only
+    // disappears from the picker while existing references survive.
+    await this.terminationReasonRepository.update(id, { isActive: false });
+    return { id, isActive: false };
   }
 
   // Probation Settings management
@@ -3169,7 +3174,13 @@ export class StoresService {
       ownerAccountId,
     );
     const reasonBeforeLock = await this.terminationReasonRepository.findOne({
-      where: { id: reasonId, storeId: profileBeforeLock.storeId },
+      // isActive: a soft-deleted reason stays readable for old references but
+      // must not be usable for a new termination (stale picker, direct API).
+      where: {
+        id: reasonId,
+        storeId: profileBeforeLock.storeId,
+        isActive: true,
+      },
       select: ['id'],
     });
     if (!reasonBeforeLock) {
@@ -3195,7 +3206,7 @@ export class StoresService {
         );
       }
       const reason = await manager.findOne(EmployeeTerminationReason, {
-        where: { id: reasonId, storeId: profile.storeId },
+        where: { id: reasonId, storeId: profile.storeId, isActive: true },
       });
       if (!reason) {
         throw new NotFoundException('Lý do thôi việc không hợp lệ');
