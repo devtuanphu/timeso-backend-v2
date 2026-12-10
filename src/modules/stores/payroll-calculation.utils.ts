@@ -52,6 +52,13 @@ export interface PayrollAssignmentFact {
   workDate: string;
   /** The shift template (ca sáng, ca tối…), for the store's wage rates. */
   workShiftId?: string | null;
+  /**
+   * The slot this assignment belongs to, and the slot's scheduled start time.
+   * Only the live-estimate in-progress credit uses them (creditInProgressFacts
+   * reads approved overtime / worked-time mode); the monthly maths ignores them.
+   */
+  shiftSlotId?: string | null;
+  shiftStartTime?: string | null;
   status: ShiftAssignmentStatus;
   attendanceStatus?: AttendanceStatus | null;
   checkInTime?: Date | string | null;

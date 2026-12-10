@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
+  IsIn,
   IsInt,
   IsNumber,
   IsOptional,
@@ -17,9 +18,24 @@ import {
 export const PAYROLL_RECORD_AMOUNT_MAX = 100_000_000;
 
 export class CreatePayrollRecordDto {
-  @ApiProperty({ description: 'Khoản (store_payroll_rules.id), loại ghi nhận thủ công' })
+  @ApiPropertyOptional({
+    description:
+      'Khoản (store_payroll_rules.id), loại ghi nhận thủ công. Bỏ trống khi dùng `otherCategory` (ghi nhận khác). Phải có đúng một trong hai.',
+  })
+  // Chỉ bắt buộc (và kiểm UUID) khi không dùng "Ghi nhận khác"; service kiểm
+  // "đúng một trong hai" để không nhận cả hai cùng lúc.
+  @ValidateIf((o: CreatePayrollRecordDto) => !o.otherCategory)
   @IsUUID()
-  ruleId: string;
+  ruleId?: string;
+
+  @ApiPropertyOptional({
+    enum: ['bonus', 'fine'],
+    description:
+      'Ghi nhận khác (không gắn khoản có sẵn): chiều thưởng / phạt. Backend tự tạo / dùng lại khoản hệ thống "Ghi nhận khác" của chiều đó cho cửa hàng. Dùng khi `ruleId` trống.',
+  })
+  @ValidateIf((o: CreatePayrollRecordDto) => !o.ruleId)
+  @IsIn(['bonus', 'fine'])
+  otherCategory?: 'bonus' | 'fine';
 
   @ApiProperty({ example: '2026-10-15', description: 'Ngày phát sinh (giờ VN)' })
   @Matches(/^\d{4}-\d{2}-\d{2}$/)

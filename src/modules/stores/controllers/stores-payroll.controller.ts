@@ -615,10 +615,17 @@ export class StoresPayrollController {
     @Param('profileId') profileId: string,
     @GetUser() user: any,
     @Query('month') month?: string,
+    // App chủ (Lương nhân viên) gửi để cộng ca đang làm vào lương tạm tính.
+    // App nhân viên KHÔNG gửi (nó tự cộng ca đang làm ở client) nên không trùng.
+    @Query('includeInProgress') includeInProgress?: string,
   ) {
     // Owner of the employee's store, or the employee — never a coworker.
     await this.storesService.assertEmployeeSalaryAccess(profileId, user.userId);
-    return this.storesService.getEmployeeSalaries(profileId, month);
+    return this.storesService.getEmployeeSalaries(
+      profileId,
+      month,
+      includeInProgress === 'true',
+    );
   }
 
   @Get('employees/:profileId/estimated-salary')

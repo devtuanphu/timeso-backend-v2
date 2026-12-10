@@ -134,6 +134,22 @@ const PAYSLIP_ROW_UNIT_PRICE_MAX = 10_000_000;
 const CUSTOM_RULE_CODE: string = PayrollRuleCode.CUSTOM;
 
 /**
+ * Khoản hệ thống "Ghi nhận khác": chủ ghi nhận một khoản thưởng / phạt không
+ * gắn với khoản có sẵn nào (sheet "Ghi nhận thưởng / vi phạm", chip mặc định).
+ * Backend tự tạo / dùng lại một khoản cho mỗi chiều (thưởng / phạt) của cửa
+ * hàng. `ruleType` mang dấu nhận biết (sentinel): KHÔNG hiện ở màn Thiết lập
+ * tính lương và KHÔNG bị xoá khi lưu thiết lập (xem getPayrollSetting /
+ * syncPayrollRulesV2) — không cần migration vì chỉ dùng cột ruleType sẵn có.
+ */
+const OTHER_RECORD_RULE_TYPE = 'SYSTEM_OTHER_RECORD';
+const OTHER_RECORD_RULE_NAME = 'Ghi nhận khác';
+
+/** Khoản "Ghi nhận khác" là khoản hệ thống (ẩn khỏi Thiết lập tính lương). */
+export const isSystemOtherRecordRule = (
+  rule: Pick<StorePayrollRule, 'ruleType'> | null | undefined,
+): boolean => rule?.ruleType === OTHER_RECORD_RULE_TYPE;
+
+/**
  * Cách tính v2 gần đúng của một cấu hình v3, ghi kèm vào calc_mode / value /
  * threshold: app cũ (v2) chỉ hiển thị được chừng đó, còn tiền luôn tính theo
  * calc_config. Không bao giờ dùng để tính lương.
@@ -315,6 +331,8 @@ import {
   scheduledMinutesByDate,
 } from '../payroll-calculation.utils';
 import { effectiveWindowOf } from '../attendance-time.utils';
+import { creditedWorkedMinutes, resolveAttendanceRules } from '../attendance-rules';
+import { resolveWorkedTimeMode, shiftStartKey } from '../worked-time-rules';
 import { StoreWageRate } from '../entities/store-wage-rate.entity';
 import { WorkShift } from '../entities/work-shift.entity';
 import { StoreRole } from '../entities/store-role.entity';
@@ -579,7 +597,12 @@ export class StoresPayrollPart {
         where: v2 ? { storeId } : { storeId, isActive: true },
         order: { createdAt: 'ASC' },
       })
-    ).filter((rule) => v2 || !rule.calcMode);
+    ).filter(
+      (rule) =>
+        // Khoản hệ thống "Ghi nhận khác": không hiện ở màn Thiết lập tính lương
+        // (chủ không sửa / xoá trực tiếp; nó được quản lý qua sheet ghi nhận).
+        !isSystemOtherRecordRule(rule) && (v2 || !rule.calcMode),
+    );
     await this.dropGoneScopeIds(rules);
     const incrementRules = await this.payrollIncrementRuleRepository.find({
       where: { storeId, isActive: true },
@@ -1031,7 +1054,12 @@ export class StoresPayrollPart {
       const existing = new Set(found.map((profile) => profile.id));
       goneIds = new Set(scopeIds.filter((id) => !existing.has(id)));
     }
-    const current = await repo.find({ where: { storeId } });
+    // Khoản hệ thống "Ghi nhận khác" không nằm trong danh sách màn Thiết lập,
+    // nên app không gửi lại: loại khỏi `current` để không bị đối chiếu (khớp
+    // nhầm) và không bị retire ở toRemove bên dưới — nó tồn tại độc lập.
+    const current = (await repo.find({ where: { storeId } })).filter(
+      (rule) => !isSystemOtherRecordRule(rule),
+    );
     const used = new Set<string>();
     const toSave: StorePayrollRule[] = [];
     const today = vnDateString();
@@ -1287,6 +1315,70 @@ export class StoresPayrollPart {
     }
   }
 
+  /**
+   * Khoản hệ thống "Ghi nhận khác" của một chiều (thưởng / phạt) cho cửa hàng:
+   * tìm khoản đang có (theo dấu `ruleType`), không có thì tạo mới. Idempotent và
+   * an toàn khi nhiều request đồng thời: chạy trong transaction, khoá advisory
+   * trên cùng khoá với upsertPayrollSetting (`payroll-rules:<storeId>`) nên hai
+   * lần ghi nhận "Ghi nhận khác" cùng lúc không tạo hai khoản trùng (và không
+   * đua với lúc chủ lưu Thiết lập tính lương).
+   *
+   * Cách tính:
+   * - Phạt: `MANUAL_AMOUNT` (chủ nhập số tiền mỗi lần — createPayrollRecord bắt
+   *   buộc nhập qua manualAmountError).
+   * - Thưởng: `FIXED` mỗi lần (OCCURRENCE), mức 0đ; nhận số tiền riêng của từng
+   *   lần (acceptsRecordAmount) và createPayrollRecord bắt buộc nhập số tiền.
+   * Cả hai được định giá đúng số chủ nhập qua pricedRecordsOf (ghi nhận có
+   * amount), nên vào adjustmentBreakdown và tổng thưởng / phạt như mọi ghi nhận.
+   */
+  async findOrCreateOtherRecordRule(
+    this: StoresService,
+    storeId: string,
+    category: 'bonus' | 'fine',
+  ): Promise<StorePayrollRule> {
+    const ruleCategory =
+      category === 'fine' ? PayrollRuleCategory.FINE : PayrollRuleCategory.BONUS;
+    return this.dataSource.transaction(async (manager) => {
+      await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+        `payroll-rules:${storeId}`,
+      ]);
+      const repo = manager.getRepository(StorePayrollRule);
+      const existing = await repo.findOne({
+        where: {
+          storeId,
+          ruleType: OTHER_RECORD_RULE_TYPE,
+          category: ruleCategory,
+          isActive: true,
+        },
+        order: { createdAt: 'DESC' },
+      });
+      if (existing) return existing;
+      const config: RuleCalcConfig =
+        category === 'fine'
+          ? { kind: 'MANUAL_AMOUNT', unit: 'OCCURRENCE' }
+          : { kind: 'FIXED', amount: 0, unit: 'OCCURRENCE' };
+      const fallback = fallbackCalcModeOf(config, PayrollRuleCode.CUSTOM);
+      const today = vnDateString();
+      return repo.save(
+        repo.create({
+          storeId,
+          category: ruleCategory,
+          name: OTHER_RECORD_RULE_NAME,
+          ruleType: OTHER_RECORD_RULE_TYPE,
+          calcType: PayrollCalcType.AMOUNT,
+          value: fallback.value,
+          isActive: true,
+          isCustom: true,
+          code: PayrollRuleCode.CUSTOM,
+          calcMode: fallback.calcMode,
+          threshold: fallback.threshold,
+          calcConfig: config as unknown as Record<string, unknown>,
+          validFrom: today,
+        }),
+      );
+    });
+  }
+
   async createPayrollRecord(
     this: StoresService,
     profileId: string,
@@ -1297,9 +1389,18 @@ export class StoresPayrollPart {
     if (!profile?.storeId || !isShiftEligibleEmploymentStatus(profile.employmentStatus)) {
       throw new NotFoundException('Không tìm thấy nhân viên đang làm');
     }
-    let rule = await this.payrollRuleRepository.findOne({
-      where: { id: dto.ruleId, storeId: profile.storeId },
-    });
+    // Đúng một trong hai: khoản có sẵn (ruleId) HOẶC "Ghi nhận khác"
+    // (otherCategory). Có cả hai = request mơ hồ; không có = thiếu dữ liệu.
+    if (!!dto.ruleId === !!dto.otherCategory) {
+      throw new BadRequestException(
+        'Cần đúng một trong "ruleId" hoặc "otherCategory"',
+      );
+    }
+    let rule = dto.otherCategory
+      ? await this.findOrCreateOtherRecordRule(profile.storeId, dto.otherCategory)
+      : await this.payrollRuleRepository.findOne({
+          where: { id: dto.ruleId, storeId: profile.storeId },
+        });
     if (!rule) {
       // App còn giữ id của phiên bản đã hết hạn (khoản vừa được sửa): ghi nhận
       // vào phiên bản đang áp dụng của cùng khoản.
@@ -1375,9 +1476,10 @@ export class StoresPayrollPart {
         'Khoản này tính theo số lượng, không nhập số tiền riêng cho từng lần được',
       );
     }
-    // Khoản hiện tại "Tuỳ chọn": chủ BẮT BUỘC nhập số tiền mỗi lần, số đó phải
-    // là số nguyên dương (manualAmountError). Thiếu / sai → 400 câu báo chung.
-    if (currentIsManual) {
+    // Khoản hiện tại "Tuỳ chọn", hoặc khoản hệ thống "Ghi nhận khác" (cả chiều
+    // thưởng lẫn phạt): chủ BẮT BUỘC nhập số tiền mỗi lần, số đó phải là số
+    // nguyên dương (manualAmountError). Thiếu / sai → 400 câu báo chung.
+    if (currentIsManual || isSystemOtherRecordRule(rule)) {
       const amountError = manualAmountError(dto.amount);
       if (amountError) throw new BadRequestException(amountError);
     }
@@ -2109,6 +2211,8 @@ export class StoresPayrollPart {
         id: a.id,
         workDate,
         workShiftId: a.shiftSlot?.workShiftId ?? null,
+        shiftSlotId: a.shiftSlotId ?? a.shiftSlot?.id ?? null,
+        shiftStartTime: a.shiftSlot?.startTime || a.shiftSlot?.workShift?.startTime || null,
         status: a.status,
         attendanceStatus: a.attendanceStatus ?? null,
         checkInTime: a.checkInTime ?? null,
@@ -2732,6 +2836,80 @@ export class StoresPayrollPart {
     });
   }
 
+  /**
+   * Credit shifts under way (CONFIRMED with a check-in, not yet checked out)
+   * into the monthly attendance facts of the LIVE estimate only. Each such
+   * shift becomes a COMPLETED-like fact whose workedMinutes is credited up to
+   * `now`, capped at the shift end — the SAME helpers and cap as getAccruedPay
+   * (the owner attendance "accrued pay" screen), so the salary screen and the
+   * attendance screen agree. Checked-out shifts are untouched (no double count:
+   * once COMPLETED with stored workedMinutes they are already summarized), as
+   * are APPROVED / absent shifts.
+   *
+   * Read-only: never persists. Returns a new array; the input is not mutated.
+   * Used from the estimate path of composeLivePayslip; stored recompute and
+   * finalized payslips never call it, so stored figures never change.
+   */
+  async creditInProgressFacts(
+    this: StoresService,
+    storeId: string,
+    employeeProfileId: string,
+    assignments: PayrollAssignmentFact[],
+    now: Date,
+  ): Promise<PayrollAssignmentFact[]> {
+    const inProgress = assignments.filter(
+      (a) =>
+        a.status === ShiftAssignmentStatus.CONFIRMED &&
+        !!a.checkInTime &&
+        !a.checkOutTime,
+    );
+    if (!inProgress.length) return assignments;
+    const rules = resolveAttendanceRules(
+      await this.timekeepingSettingRepository
+        .findOne({ where: { storeId } })
+        .catch(() => null),
+    );
+    const workedTimeRules = await this.loadWorkedTimeRules(storeId);
+    const nowMs = now.getTime();
+    const credited = new Map<string, PayrollAssignmentFact>();
+    for (const a of inProgress) {
+      const start = a.windowStart ? new Date(a.windowStart) : null;
+      const end = a.windowEnd ? new Date(a.windowEnd) : null;
+      const mode = resolveWorkedTimeMode(
+        workedTimeRules,
+        employeeProfileId,
+        shiftStartKey(a.workDate, a.shiftStartTime) ?? '',
+      );
+      // Approved overtime extends the paid end past the shift end, exactly as
+      // getAccruedPay reads it (per-row; the in-progress set is small).
+      const paidUntil = await this.approvedOvertimeEnd(a.id, end, {
+        shiftSlotId: a.shiftSlotId ?? null,
+        employeeId: employeeProfileId,
+      });
+      const workedMinutes = creditedWorkedMinutes({
+        start,
+        // null while now < the shift end: never credit time not yet reached.
+        end: end && nowMs >= end.getTime() ? end : null,
+        checkIn: new Date(a.checkInTime as Date),
+        checkOut: now,
+        rules,
+        storedLateMinutes: a.lateMinutes,
+        paidUntil,
+        mode,
+        capAtPaidEnd: true,
+      });
+      credited.set(a.id, {
+        ...a,
+        // Treated as COMPLETED for the summary so the day counts and the hours
+        // / earned base include it; workedMinutes is the credited estimate.
+        status: ShiftAssignmentStatus.COMPLETED,
+        workedMinutes,
+        checkOutTime: now,
+      });
+    }
+    return assignments.map((a) => credited.get(a.id) ?? a);
+  }
+
   async computeEmployeePayslip(
     this: StoresService,
     p: {
@@ -2746,6 +2924,12 @@ export class StoresPayrollPart {
       existingSalaryId?: string | null;
       otherDeductions?: number | null;
       now?: Date;
+      /**
+       * Live estimate only: credit shifts under way up to this instant (see
+       * creditInProgressFacts). Omitted on stored recompute / finalized paths,
+       * so those never change.
+       */
+      creditInProgressAsOf?: Date;
       /** The store's payslip template, when the caller already loaded it. */
       payslipRows?: PayslipRowsSnapshot | null;
       /**
@@ -2776,12 +2960,23 @@ export class StoresPayrollPart {
      */
     wageRate: number | null;
   }> {
-    const assignments = await this.loadMonthlyAssignments(
+    const loaded = await this.loadMonthlyAssignments(
       p.employeeProfileId,
       p.storeId,
       p.month,
       p.manager,
     );
+    // Live estimate: credit shifts under way up to now (capped at the shift
+    // end, same as the owner attendance screen). Stored recompute / finalized
+    // paths omit `creditInProgressAsOf`, so their assignments are unchanged.
+    const assignments = p.creditInProgressAsOf
+      ? await this.creditInProgressFacts(
+          p.storeId,
+          p.employeeProfileId,
+          loaded,
+          p.creditInProgressAsOf,
+        )
+      : loaded;
     const todayVn = vnDateString(p.now ?? new Date());
     const facts = summarizeMonthlyAttendance(assignments, todayVn);
     facts.monthComplete = todayVn >= p.month.endExclusiveDate;
@@ -4252,6 +4447,11 @@ export class StoresPayrollPart {
     this: StoresService,
     employeeProfileId: string,
     month?: string,
+    // Owner-only opt-in (route query `includeInProgress=true`): credit shifts
+    // under way into the live estimate. Staff never sends it, so the staff
+    // payslip stays "completed only" and its client-side in-progress add-on
+    // (SalaryScreen / SalaryCard) does not double count.
+    includeInProgress = false,
   ) {
     const where: any = { employeeProfileId };
     let vnMonth: VnMonth | null = null;
@@ -4291,12 +4491,18 @@ export class StoresPayrollPart {
       const estimate = await this.buildEstimatePayslipRow(
         employeeProfileId,
         selectedMonth,
+        includeInProgress,
       );
       return estimate ? [estimate] : [];
     }
     return Promise.all(
       rows.map((row) =>
-        this.presentPayslipForMonth(row, selectedMonth, isCurrentMonth),
+        this.presentPayslipForMonth(
+          row,
+          selectedMonth,
+          isCurrentMonth,
+          includeInProgress,
+        ),
       ),
     );
   }
@@ -4322,6 +4528,9 @@ export class StoresPayrollPart {
     row: EmployeeSalary,
     month: VnMonth,
     isCurrentMonth = true,
+    // Owner-only: credit shifts under way (see getEmployeeSalaries). Default
+    // false keeps the staff payslip "completed only".
+    includeInProgress = false,
   ): Promise<
     EmployeeSalary & {
       isEstimate: boolean;
@@ -4353,6 +4562,13 @@ export class StoresPayrollPart {
       storeId,
       month,
       row,
+      undefined,
+      // Credit shifts under way only when the owner opted in AND this is the
+      // live estimate branch. Finalized / past months show stored figures; its
+      // adjustmentBreakdown is checked against stored bonus / penalty — crediting
+      // there would break that check (breakdown → null) and is meaningless for a
+      // closed month.
+      includeInProgress && !isFinalized && isCurrentMonth,
     );
     if (isFinalized || !isCurrentMonth) {
       const lines = computeRuleAdjustmentBreakdown(
@@ -4495,6 +4711,8 @@ export class StoresPayrollPart {
     this: StoresService,
     employeeProfileId: string,
     month: VnMonth,
+    // Owner-only opt-in (see getEmployeeSalaries); default false = completed only.
+    includeInProgress = false,
   ) {
     const profile = await this.profileRepository.findOne({
       where: { id: employeeProfileId },
@@ -4506,6 +4724,8 @@ export class StoresPayrollPart {
       profile.storeId,
       month,
       null,
+      undefined,
+      includeInProgress,
     );
     return {
       id: null,
@@ -4538,6 +4758,14 @@ export class StoresPayrollPart {
     month: VnMonth,
     existing: Pick<EmployeeSalary, 'id' | 'otherDeductions'> | null,
     standardWorkingDaysInput?: number,
+    // Live estimate of the current, unfinalized month: credit shifts under way
+    // up to now (Số ngày / Số giờ / Thực lãnh include the shift in progress).
+    // Default FALSE: the staff app already adds the in-progress shift on top of
+    // this estimate client-side (SalaryScreen / SalaryCard), so crediting here
+    // for staff would double count. Only the owner's payslip screen opts in
+    // (getEmployeeSalaries(..., includeInProgress=true)); getEstimatedSalary and
+    // every other caller stay "completed only".
+    creditInProgress = false,
   ) {
     const standardWorkingDays =
       standardWorkingDaysInput ??
@@ -4570,6 +4798,8 @@ export class StoresPayrollPart {
       existingSalaryId: existing?.id ?? null,
       otherDeductions: existing?.otherDeductions,
       stint: profile ?? undefined,
+      // Credit shifts under way only for the live estimate (see the param doc).
+      ...(creditInProgress ? { creditInProgressAsOf: new Date() } : {}),
     });
     const { facts, payslip, currentStintEarned } = composed;
     return {
