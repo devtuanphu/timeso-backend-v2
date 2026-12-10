@@ -363,13 +363,29 @@ export class StoresAttendanceController {
   })
   @ApiQuery({ name: 'from', example: '2026-12-09' })
   @ApiQuery({ name: 'to', example: '2026-12-09' })
+  @ApiQuery({
+    name: 'asOf',
+    required: false,
+    description:
+      'Mốc ISO trong quá khứ (so sánh "cùng giờ tuần trước"); bỏ trống = hiện tại. Mốc tương lai bị kẹp về hiện tại.',
+  })
   async getAccruedPay(
     @Param('id') id: string,
     @Query('from') from: string,
     @Query('to') to: string,
     @GetUser() user: any,
+    @Query('asOf') asOf?: string,
   ) {
-    return this.storesService.getAccruedPay(id, from, to, user?.userId);
+    const now = new Date();
+    let at = now;
+    if (asOf !== undefined && asOf !== '') {
+      const parsed = new Date(asOf);
+      if (Number.isNaN(parsed.getTime())) {
+        throw new BadRequestException('asOf không hợp lệ (ISO 8601)');
+      }
+      at = parsed.getTime() < now.getTime() ? parsed : now;
+    }
+    return this.storesService.getAccruedPay(id, from, to, user?.userId, at);
   }
 
   @StoreOwnerOnly()

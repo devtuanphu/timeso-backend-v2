@@ -2968,6 +2968,12 @@ export class StoresAttendancePart {
    *
    * The app sums the items of its own business-day set, so the on-screen total
    * always matches the list it shows. Only assignments with a check-in appear.
+   *
+   * `now` may be a PAST instant (the owner's "same time last week"
+   * comparison): then only check-ins at or before it count, and a check-out
+   * after it is ignored, so the shift is priced as still running at `now`.
+   * Each item carries its slot's workDate / start time so the app can apply
+   * its own business-day rule without loading that day's slots.
    */
   async getAccruedPay(
     this: StoresService,
@@ -2984,6 +2990,8 @@ export class StoresAttendancePart {
       workedMinutes: number;
       amount: number;
       state: 'COMPLETED' | 'WORKING';
+      workDate: string;
+      shiftStartTime: string | null;
     }>;
   }> {
     await this.assertOwnerStoreAccess(storeId, ownerAccountId);
@@ -3019,6 +3027,8 @@ export class StoresAttendancePart {
         ],
       })
       .andWhere('a.checkInTime IS NOT NULL')
+      // Past `now` (comparison): shifts not yet started at that instant are out.
+      .andWhere('a.checkInTime <= :asOf', { asOf: now })
       .getMany();
 
     if (!assignments.length) return { asOf: now.toISOString(), items: [] };
@@ -3079,6 +3089,8 @@ export class StoresAttendancePart {
       workedMinutes: number;
       amount: number;
       state: 'COMPLETED' | 'WORKING';
+      workDate: string;
+      shiftStartTime: string | null;
     }> = [];
 
     // Per-row helpers run sequentially (bounded by a 2-day window). A shift
@@ -3087,7 +3099,10 @@ export class StoresAttendancePart {
     for (const a of assignments) {
       const slot = a.shiftSlot;
       const workDate = String(slot?.workDate ?? '').slice(0, 10);
-      const checkedOut = !!a.checkOutTime;
+      // A check-out after `now` (past comparison instant) has not happened yet.
+      const checkedOut =
+        !!a.checkOutTime &&
+        new Date(a.checkOutTime).getTime() <= now.getTime();
       const state: 'COMPLETED' | 'WORKING' = checkedOut
         ? 'COMPLETED'
         : 'WORKING';
@@ -3197,6 +3212,12 @@ export class StoresAttendancePart {
         workedMinutes,
         amount,
         state,
+        workDate,
+        shiftStartTime:
+          String(slot?.startTime || slot?.workShift?.startTime || '').slice(
+            0,
+            5,
+          ) || null,
       });
     }
 
