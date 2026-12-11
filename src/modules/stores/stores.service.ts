@@ -769,7 +769,16 @@ export class StoresService {
         message: 'Từ khóa tìm kiếm không hợp lệ.',
       });
     }
-    const expression = `trim(regexp_replace(translate(lower(concat_ws(' ', "store"."name", "store"."address_line", "store"."ward", "store"."city")), '${VIETNAMESE_SEARCH_FROM}', '${VIETNAMESE_SEARCH_TO}'), '[^a-z0-9]+', ' ', 'g'))`;
+    // Chuẩn hoá giống normalizeStoreSearchText rồi thêm một dấu cách ở đầu, để mỗi
+    // từ khoá chỉ khớp ĐẦU một từ (" nh" khớp "Nhà", không khớp "Minh"/"Thành").
+    // Trước đây khớp chuỗi con '%nh%' trên cả tên + địa chỉ + phường + thành phố
+    // nên gõ "nh" ra gần như mọi cửa hàng ("Hồ Chí Minh", "Bình Thạnh"…).
+    const normalize = (columns: string) =>
+      `(' ' || trim(regexp_replace(translate(lower(concat_ws(' ', ${columns})), '${VIETNAMESE_SEARCH_FROM}', '${VIETNAMESE_SEARCH_TO}'), '[^a-z0-9]+', ' ', 'g')))`;
+    const expression = normalize(
+      '"store"."name", "store"."address_line", "store"."ward", "store"."city"',
+    );
+    const nameExpression = normalize('"store"."name"');
     const builder = this.storeRepository
       .createQueryBuilder('store')
       .select('store.id', 'id')
@@ -780,14 +789,21 @@ export class StoresService {
       .addSelect('store.city', 'city')
       .where('store.status = :status', { status: StoreStatus.ACTIVE })
       .andWhere('"store"."deleted_at" IS NULL');
+    const tokenParams: Record<string, string> = {};
     tokens.forEach((token, index) => {
-      builder.andWhere(`${expression} LIKE :token${index} ESCAPE E'\\\\'`, {
-        [`token${index}`]: `%${escapeLikeToken(token)}%`,
-      });
+      tokenParams[`token${index}`] = `% ${escapeLikeToken(token)}%`;
     });
+    const matchAll = (target: string) =>
+      tokens
+        .map((_, index) => `${target} LIKE :token${index} ESCAPE E'\\\\'`)
+        .join(' AND ');
+    builder.andWhere(`(${matchAll(expression)})`, tokenParams);
     const offset = (query.page - 1) * query.limit;
     const rows = await builder
-      .orderBy(
+      // Cửa hàng khớp theo TÊN lên trước, khớp chỉ nhờ địa chỉ xếp sau.
+      .addSelect(`CASE WHEN ${matchAll(nameExpression)} THEN 0 ELSE 1 END`, 'name_rank')
+      .orderBy('name_rank', 'ASC')
+      .addOrderBy(
         `translate(lower("store"."name"), '${VIETNAMESE_SEARCH_FROM}', '${VIETNAMESE_SEARCH_TO}')`,
         'ASC',
       )
