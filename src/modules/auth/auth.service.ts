@@ -377,6 +377,15 @@ export class AuthService {
   }
 
   async login(user: any, appType: AppType = AppType.OWNER_APP) {
+    // A blocked account must never obtain a new token. This guards every
+    // caller of login() (password login, OTP activation, refresh), so an admin
+    // lock takes effect on the next login attempt, not only on the access
+    // token's natural expiry.
+    if (user.status === AccountStatus.BLOCKED) {
+      throw new UnauthorizedException(
+        'Tài khoản đã bị khoá. Vui lòng liên hệ hỗ trợ.',
+      );
+    }
     if (user.status === 'unverified') {
       // Trả về thông tin để frontend chuyển sang màn xác thực
       // OTP sẽ chỉ được gửi khi user bấm nút "Gửi OTP" trên màn xác thực
@@ -868,6 +877,13 @@ export class AuthService {
 
       const user = await this.accountsService.findById(accountId);
       if (!user) throw new UnauthorizedException('User no longer exists');
+      // A non-active (blocked) account must not be able to mint a new access
+      // token via a still-valid refresh token. Without this, locking an
+      // account only blocks the access-token strategy (status=ACTIVE filter),
+      // while the refresh token keeps issuing fresh access tokens.
+      if (user.status !== AccountStatus.ACTIVE) {
+        throw new UnauthorizedException('Invalid refresh token');
+      }
 
       return this.login(user, resolvedAppType);
     } catch (e) {

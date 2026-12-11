@@ -13,6 +13,7 @@ import { DevicesModule } from './modules/devices/devices.module';
 import { ChatGroupsModule } from './modules/chat-groups/chat-groups.module';
 import { AiReportsModule } from './modules/ai-reports/ai-reports.module';
 import { ApproverIdentityChangeModule } from './modules/stores/approver-identity-change.module';
+import { AdminModule } from './modules/admin/admin.module';
 import { ServeStaticModule } from '@nestjs/serve-static';
 import { BullModule } from '@nestjs/bullmq';
 import { join } from 'path';
@@ -57,6 +58,7 @@ import { getAppBullExtraOptions, getAppScheduleOptions } from './app-runtime.con
     // A4(b): global hook letting the accounts module report an approver's CCCD
     // change to the store owner without a stores-module dependency cycle.
     ApproverIdentityChangeModule,
+    AdminModule,
   ],
   controllers: [AppController],
   providers: [AppService],

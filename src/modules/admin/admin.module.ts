@@ -1,0 +1,65 @@
+import { Module } from '@nestjs/common';
+import { ConfigModule, ConfigService } from '@nestjs/config';
+import { JwtModule } from '@nestjs/jwt';
+import { PassportModule } from '@nestjs/passport';
+import { TypeOrmModule } from '@nestjs/typeorm';
+
+import { AdminAccount } from './entities/admin-account.entity';
+import { AdminAuditLog } from './entities/admin-audit-log.entity';
+import { getAdminJwtExpiresIn, requireAdminJwtSecret } from './admin-jwt.config';
+import { AdminJwtStrategy } from './strategies/admin-jwt.strategy';
+import { AdminJwtGuard } from './guards/admin-jwt.guard';
+import { AdminRolesGuard } from './guards/admin-roles.guard';
+import { AdminLoginThrottle } from './services/admin-login-throttle';
+import { AdminAuthService } from './services/admin-auth.service';
+import { AdminAuditService } from './services/admin-audit.service';
+import { AdminStatsService } from './services/admin-stats.service';
+import { AdminStoresService } from './services/admin-stores.service';
+import { AdminAccountsService } from './services/admin-accounts.service';
+import { AdminAdminsService } from './services/admin-admins.service';
+import { AdminAuthController } from './controllers/admin-auth.controller';
+import { AdminStatsController } from './controllers/admin-stats.controller';
+import { AdminStoresController } from './controllers/admin-stores.controller';
+import { AdminAccountsController } from './controllers/admin-accounts.controller';
+import { AdminAdminsController } from './controllers/admin-admins.controller';
+import { AdminAuditController } from './controllers/admin-audit.controller';
+
+@Module({
+  imports: [
+    ConfigModule,
+    PassportModule,
+    // Admin-only JWT: isolated secret (distinct from owner/staff secrets) and
+    // its own TTL. The factory throws at boot in production if the secret is
+    // missing or collides with JWT_SECRET/JWT_REFRESH_SECRET.
+    JwtModule.registerAsync({
+      imports: [ConfigModule],
+      inject: [ConfigService],
+      useFactory: (configService: ConfigService) => ({
+        secret: requireAdminJwtSecret(configService),
+        signOptions: { expiresIn: getAdminJwtExpiresIn(configService) as never },
+      }),
+    }),
+    TypeOrmModule.forFeature([AdminAccount, AdminAuditLog]),
+  ],
+  controllers: [
+    AdminAuthController,
+    AdminStatsController,
+    AdminStoresController,
+    AdminAccountsController,
+    AdminAdminsController,
+    AdminAuditController,
+  ],
+  providers: [
+    AdminJwtStrategy,
+    AdminJwtGuard,
+    AdminRolesGuard,
+    AdminLoginThrottle,
+    AdminAuthService,
+    AdminAuditService,
+    AdminStatsService,
+    AdminStoresService,
+    AdminAccountsService,
+    AdminAdminsService,
+  ],
+})
+export class AdminModule {}
