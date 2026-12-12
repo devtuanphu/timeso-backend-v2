@@ -3080,8 +3080,12 @@ export class StoresService {
     // 2. Lọc danh sách nhân viên thực tế cần trả về
     let filteredEmployees = allEmployees;
     if (typeName && typeName !== 'All') {
-      filteredEmployees = allEmployees.filter(
-        (emp) => emp.employeeType?.name === typeName,
+      // 'Unassigned' là nhãn của nhóm chưa gán loại (typeCounts ở trên): lọc
+      // theo "không có loại", không so tên.
+      filteredEmployees = allEmployees.filter((emp) =>
+        typeName === 'Unassigned'
+          ? !emp.employeeType?.name
+          : emp.employeeType?.name === typeName,
       );
     }
 
@@ -3168,6 +3172,62 @@ export class StoresService {
       employees: employeesWithStats,
       summary,
       typeCounts,
+    };
+  }
+
+  /**
+   * Thẻ "Tổng quan" của màn danh sách nhân viên (app chủ) cho một tháng VN:
+   * - total: số nhân viên còn làm ở cuối tháng (tháng này = hiện tại);
+   * - newHires: số người vào làm (joined_at) trong tháng;
+   * - left: số người nghỉ (left_at, cũ thì deleted_at) trong tháng;
+   * kèm số của tháng trước để app hiện mức tăng / giảm. Hồ sơ PENDING (đơn
+   * ứng tuyển chưa duyệt) không tính. Các cột timestamp lưu giờ VN (giờ máy
+   * chủ), nên so trực tiếp với mốc 'YYYY-MM-01 00:00'. Người nghỉ rồi được
+   * nhận lại chỉ còn đợt làm mới (left_at bị xoá khi nhận lại).
+   */
+  async getEmployeeOverview(storeId: string, month?: string) {
+    const parsed = month ? parseVnMonthInput(month) : null;
+    if (month && !parsed) {
+      throw new BadRequestException('Tháng không hợp lệ (YYYY-MM)');
+    }
+    const target = parsed ?? vnMonthOf();
+    const markerOf = (year: number, monthIndex: number) => {
+      const d = new Date(Date.UTC(year, monthIndex, 1));
+      return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-01 00:00:00`;
+    };
+    const prevStart = markerOf(target.year, target.monthIndex - 1);
+    const start = markerOf(target.year, target.monthIndex);
+    const end = markerOf(target.year, target.monthIndex + 1);
+    const rows: Array<Record<string, string | number>> =
+      await this.profileRepository.query(
+        `SELECT
+           COUNT(*) FILTER (WHERE (p.joined_at IS NULL OR p.joined_at < $3::timestamp)
+             AND (COALESCE(p.left_at, p.deleted_at) IS NULL OR COALESCE(p.left_at, p.deleted_at) >= $3::timestamp)) AS total,
+           COUNT(*) FILTER (WHERE (p.joined_at IS NULL OR p.joined_at < $2::timestamp)
+             AND (COALESCE(p.left_at, p.deleted_at) IS NULL OR COALESCE(p.left_at, p.deleted_at) >= $2::timestamp)) AS prev_total,
+           COUNT(*) FILTER (WHERE p.joined_at >= $2::timestamp AND p.joined_at < $3::timestamp) AS new_hires,
+           COUNT(*) FILTER (WHERE p.joined_at >= $1::timestamp AND p.joined_at < $2::timestamp) AS prev_new_hires,
+           COUNT(*) FILTER (WHERE COALESCE(p.left_at, p.deleted_at) >= $2::timestamp
+             AND COALESCE(p.left_at, p.deleted_at) < $3::timestamp) AS left_count,
+           COUNT(*) FILTER (WHERE COALESCE(p.left_at, p.deleted_at) >= $1::timestamp
+             AND COALESCE(p.left_at, p.deleted_at) < $2::timestamp) AS prev_left_count
+         FROM employee_profiles p
+        WHERE p.store_id = $4
+          AND p.employment_status <> $5`,
+        [prevStart, start, end, storeId, EmploymentStatus.PENDING],
+      );
+    const row = rows?.[0] ?? {};
+    const n = (key: string) => Number(row[key]) || 0;
+    return {
+      month: start.slice(0, 7),
+      total: n('total'),
+      newHires: n('new_hires'),
+      left: n('left_count'),
+      previous: {
+        total: n('prev_total'),
+        newHires: n('prev_new_hires'),
+        left: n('prev_left_count'),
+      },
     };
   }
 

@@ -123,6 +123,7 @@ import { ACTIVITY_ACTIONS, toActivityDate } from '../activity-log.summary';
 import { calculateShiftEarnings } from '../shift-earnings.utils';
 import { wageRateForShift } from '../wage-rates.utils';
 import { effectiveWindowOf } from '../attendance-time.utils';
+import { createEstimateCostCache } from './payroll.part';
 import { countWorkingDaysInMonth } from '../working-days.utils';
 import {
   vnClockHHmm,
@@ -791,7 +792,16 @@ export class StoresSchedulingPart {
         );
       }
       // The same-name rule ("same name only on different days") needs work
-      // dates; a new template has none, so no name can clash yet.
+      // dates; a new template has none, so no name can clash yet. A template
+      // identical to an existing one (same name and hours) is refused: the
+      // settings list would show indistinguishable rows (feedback 2026-12-12).
+      await this.assertNoDuplicateWorkShiftTemplate(
+        manager,
+        storeId,
+        shiftName,
+        shiftStartTime,
+        shiftEndTime,
+      );
       const shift = manager.create(WorkShift, {
         storeId,
         shiftName,
@@ -805,6 +815,37 @@ export class StoresSchedulingPart {
       });
       return manager.save(WorkShift, shift);
     });
+  }
+
+  /**
+   * Refuses a shift template that repeats another active settings template of
+   * the store: same name (trimmed, case-insensitive) and same start and end
+   * (HH:mm). Callers hold `lockStoreShiftAvailability`, so two concurrent
+   * saves of the same template cannot both pass.
+   */
+  async assertNoDuplicateWorkShiftTemplate(
+    this: StoresService,
+    manager: EntityManager,
+    storeId: string,
+    shiftName: string,
+    startTime: string,
+    endTime: string,
+    excludeShiftId?: string,
+  ): Promise<void> {
+    const key = shiftName.trim().toLocaleLowerCase('vi');
+    const templates = await this.listSettingsWorkShifts(storeId, manager);
+    const clash = templates.find(
+      (other) =>
+        other.id !== excludeShiftId &&
+        (other.shiftName ?? '').trim().toLocaleLowerCase('vi') === key &&
+        sameShiftTime(other.startTime, startTime) &&
+        sameShiftTime(other.endTime, endTime),
+    );
+    if (clash) {
+      throw new BadRequestException(
+        `Đã có ca "${clash.shiftName}" ${startTime.slice(0, 5)} - ${endTime.slice(0, 5)}. Vui lòng đổi tên hoặc giờ ca.`,
+      );
+    }
   }
 
   /**
@@ -2391,6 +2432,20 @@ export class StoresSchedulingPart {
         if (sameNameHit) {
           throw new BadRequestException(sameNameShiftMessage(sameNameHit));
         }
+      }
+      if (
+        nextName !== undefined ||
+        nextStartInput !== undefined ||
+        nextEndInput !== undefined
+      ) {
+        await this.assertNoDuplicateWorkShiftTemplate(
+          manager,
+          storeId,
+          nextName ?? shift.shiftName,
+          nextStart,
+          nextEnd,
+          shiftId,
+        );
       }
       timeChanged =
         (nextStartInput !== undefined &&
@@ -6423,6 +6478,8 @@ export class StoresSchedulingPart {
       storeId?: string;
       employeeProfileId?: string;
       status?: string;
+      /** Tuỳ chọn `YYYY-MM`: chỉ lấy ca có ngày làm trong tháng (màn phê duyệt). */
+      month?: string;
     },
     accountId?: string,
   ) {
@@ -6471,9 +6528,41 @@ export class StoresSchedulingPart {
         },
       };
     }
-    if (filters.status) where.status = filters.status;
+    if (filters.status) {
+      // Một hoặc nhiều trạng thái, phân tách bằng dấu phẩy (vd
+      // "APPROVED,CONFIRMED,COMPLETED" cho tab Đã duyệt: ca đã duyệt rồi vào /
+      // ra ca vẫn là ca đã duyệt). Giá trị lạ → 400 thay vì lỗi ép kiểu enum.
+      const statuses = filters.status
+        .split(',')
+        .map((item) => item.trim().toUpperCase())
+        .filter(Boolean);
+      const known = Object.values(ShiftAssignmentStatus) as string[];
+      if (!statuses.length || statuses.some((item) => !known.includes(item))) {
+        throw new BadRequestException(
+          `status không hợp lệ: "${filters.status}"`,
+        );
+      }
+      where.status = statuses.length === 1 ? statuses[0] : In(statuses);
+    }
+    if (filters.month !== undefined) {
+      const match = /^(\d{4})-(\d{2})$/.exec(filters.month);
+      const monthNumber = match ? Number(match[2]) : 0;
+      if (!match || monthNumber < 1 || monthNumber > 12) {
+        throw new BadRequestException('month phải có dạng YYYY-MM');
+      }
+      const lastDay = new Date(
+        Date.UTC(Number(match[1]), monthNumber, 0),
+      ).getUTCDate();
+      where.shiftSlot = {
+        ...(where.shiftSlot ?? {}),
+        workDate: Between(
+          `${filters.month}-01`,
+          `${filters.month}-${String(lastDay).padStart(2, '0')}`,
+        ),
+      };
+    }
 
-    return this.shiftAssignmentRepository.find({
+    const rows = await this.shiftAssignmentRepository.find({
       where,
       relations: [
         'shiftSlot',
@@ -6486,5 +6575,30 @@ export class StoresSchedulingPart {
       ],
       order: { createdAt: 'DESC' },
     });
+
+    // Additive `estimatedCost` (number | null) cho màn phê duyệt của chủ: dự kiến
+    // chi phí của ca theo đúng công thức lương. Chỉ tính được khi biết cửa hàng
+    // (đệm theo request để tránh N× truy vấn). Trường chỉ thêm, client cũ bỏ qua.
+    if (!scopedStoreId) return rows;
+    const cache = createEstimateCostCache();
+    for (const row of rows) {
+      const window = effectiveWindowOf(row);
+      const estimatedCost = await this.estimateShiftCost(
+        {
+          employeeProfileId: row.employeeId,
+          storeId: scopedStoreId,
+          workShiftId: row.shiftSlot?.workShiftId ?? null,
+          workDate: row.shiftSlot?.workDate
+            ? String(row.shiftSlot.workDate).slice(0, 10)
+            : null,
+          start: window.start,
+          end: window.end,
+        },
+        cache,
+      );
+      (row as unknown as { estimatedCost: number | null }).estimatedCost =
+        estimatedCost;
+    }
+    return rows;
   }
 }

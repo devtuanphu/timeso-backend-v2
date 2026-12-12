@@ -1781,6 +1781,21 @@ export class StoresController {
   }
 
   @StoreOwnerOnly()
+  @Get(':id/employees/overview')
+  @ApiOperation({
+    summary: 'Tổng quan nhân sự theo tháng (tổng nhân viên, người mới, nghỉ việc)',
+  })
+  @ApiQuery({ name: 'month', required: false, example: '2026-12' })
+  async getEmployeeOverview(
+    @GetUser() user: any,
+    @Param('id') storeId: string,
+    @Query('month') month?: string,
+  ) {
+    await this.storesService.assertOwnerStoreAccess(storeId, user.userId);
+    return this.storesService.getEmployeeOverview(storeId, month);
+  }
+
+  @StoreOwnerOnly()
   @Get(':id/employees/monthly-summaries')
   @ApiOperation({
     summary: 'Lấy thống kê tháng của nhân viên',

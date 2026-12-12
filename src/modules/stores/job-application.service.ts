@@ -1572,6 +1572,8 @@ export class JobApplicationService {
         : null,
       appliedPositionName,
       appliedDepartmentName,
+      appliedPositionId: row.appliedPositionId ?? null,
+      appliedDepartmentId: row.appliedDepartmentId ?? null,
       postingId: row.postingId ?? null,
       postingTitle: row.postingTitle ?? null,
       formerEmployment,

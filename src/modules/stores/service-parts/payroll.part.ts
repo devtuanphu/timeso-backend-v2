@@ -478,6 +478,26 @@ export function selectRateForMonth<T extends RateAdjustmentRow>(
 }
 
 /**
+ * Bộ nhớ đệm trong phạm vi MỘT request để `estimateShiftCost` không chạy N× các
+ * truy vấn hợp đồng / đơn giá / ngày công khi tính cho cả một danh sách yêu cầu.
+ * Chỉ sống trong một lần gọi HTTP (tạo mới ở mỗi handler), không chia sẻ toàn cục.
+ */
+export interface EstimateCostCache {
+  /** profileId → hợp đồng đang hiệu lực (null = không có / không tìm thấy profile). */
+  profiles: Map<string, { contract: EmployeeContract | null } | null>;
+  /** `${profileId}:${monthKey}` → đơn giá hợp đồng của tháng. */
+  rates: Map<string, number>;
+  /** `${storeId}:${monthKey}` → số ngày công chuẩn của tháng. */
+  workingDays: Map<string, number>;
+}
+
+export const createEstimateCostCache = (): EstimateCostCache => ({
+  profiles: new Map(),
+  rates: new Map(),
+  workingDays: new Map(),
+});
+
+/**
  * StoresPayrollPart: payroll methods of StoresService, split out of stores.service.ts.
  * They still live on StoresService.prototype (applyClassParts), so DI, callers
  * and routes are unchanged; `this` is the StoresService instance.
@@ -2798,6 +2818,123 @@ export class StoresPayrollPart {
         to: p.to ?? null,
       },
     });
+  }
+
+  /**
+   * Dự kiến chi phí (đồng) của MỘT ca để hiển thị ở danh sách phê duyệt của chủ —
+   * cùng chuỗi công thức với lương ca đang chạy ở attendance.part.ts
+   * (resolveRateForMonth → wageRateOfShift → HOUR: đơn giá × giờ; còn lại:
+   * calculateShiftEarnings). Chỉ đọc, không ghi, KHÔNG log số tiền. Mọi lỗi đều
+   * nuốt về `null` để không bao giờ làm vỡ danh sách; thiếu hợp đồng cũng trả
+   * `null`. Truyền `cache` (createEstimateCostCache) khi tính cho cả danh sách để
+   * không lặp truy vấn theo từng dòng.
+   *
+   * `hourlyOnly`: dùng cho tăng ca — chỉ ước tính được theo đơn giá giờ, nên với
+   * hợp đồng KHÔNG trả theo giờ sẽ trả `null` thay vì bịa một con số (phần phụ
+   * trội theo hệ số tăng ca nằm trong bộ luật lương v3, không có helper thuần để
+   * lấy riêng hệ số mà không chạy cả engine).
+   */
+  async estimateShiftCost(
+    this: StoresService,
+    input: {
+      employeeProfileId?: string | null;
+      storeId: string;
+      workShiftId?: string | null;
+      workDate?: string | null;
+      start?: Date | string | null;
+      end?: Date | string | null;
+      /** Giờ tính trực tiếp (ưu tiên hơn start/end), dùng cho tăng ca. */
+      hours?: number | null;
+      hourlyOnly?: boolean;
+    },
+    cache?: EstimateCostCache,
+  ): Promise<number | null> {
+    try {
+      const profileId = input.employeeProfileId;
+      if (!profileId || !input.storeId) return null;
+      const workDate = String(input.workDate ?? '').slice(0, 10);
+      const month =
+        (workDate ? vnMonthOfDateString(workDate) : null) ?? vnMonthOf(new Date());
+
+      // 1) Hợp đồng đang hiệu lực của nhân viên (đệm theo profile).
+      let profileEntry = cache?.profiles.get(profileId);
+      if (profileEntry === undefined) {
+        const profile = await this.profileRepository.findOne({
+          where: { id: profileId, storeId: input.storeId },
+          relations: ['contracts'],
+        });
+        profileEntry = profile
+          ? { contract: profile.contracts?.find((c) => c.isActive) ?? null }
+          : null;
+        cache?.profiles.set(profileId, profileEntry);
+      }
+      const contract = profileEntry?.contract ?? null;
+      if (!contract) return null;
+
+      // 2) Đơn giá hợp đồng theo tháng (đệm theo profile + tháng).
+      const rateKey = `${profileId}:${month.key}`;
+      let contractRate = cache?.rates.get(rateKey);
+      if (contractRate === undefined) {
+        const resolved = await this.resolveRateForMonth(
+          profileId,
+          contract,
+          month,
+        );
+        contractRate = Number(resolved.rate) || 0;
+        cache?.rates.set(rateKey, contractRate);
+      }
+
+      // 3) Đơn giá theo ca / vị trí / khung giờ (rơi về đơn giá hợp đồng nếu
+      //    không khớp luật đơn giá nào).
+      const rate = await this.wageRateOfShift({
+        storeId: input.storeId,
+        employeeProfileId: profileId,
+        paymentType: contract.paymentType,
+        contractRate,
+        workShiftId: input.workShiftId ?? null,
+        from: input.start ?? null,
+        to: input.end ?? null,
+      });
+
+      const startDate = input.start ? new Date(input.start) : null;
+      const endDate = input.end ? new Date(input.end) : null;
+      const hours = Number.isFinite(Number(input.hours))
+        ? Number(input.hours)
+        : startDate &&
+            endDate &&
+            !Number.isNaN(startDate.getTime()) &&
+            !Number.isNaN(endDate.getTime())
+          ? (endDate.getTime() - startDate.getTime()) / 3_600_000
+          : 0;
+
+      if (contract.paymentType === PaymentType.HOUR) {
+        const perHour = Number(rate) || 0;
+        if (perHour <= 0 || hours <= 0) return 0;
+        return Math.round(perHour * hours);
+      }
+      // Tăng ca trên hợp đồng không trả theo giờ: không ước tính được một cách
+      // thuần — trả null (UI hiện "—").
+      if (input.hourlyOnly) return null;
+
+      const workingDaysKey = `${input.storeId}:${month.key}`;
+      let workingDays = cache?.workingDays.get(workingDaysKey);
+      if (workingDays === undefined) {
+        workingDays = await this.getStandardWorkingDays(input.storeId, month);
+        cache?.workingDays.set(workingDaysKey, workingDays);
+      }
+      return (
+        calculateShiftEarnings({
+          paymentType: contract.paymentType,
+          baseSalary: Number(rate) || 0,
+          hours,
+          referenceDate: workDate ? vnMiddayInstant(workDate) : new Date(),
+          workingDaysInMonth: workingDays,
+        }) ?? null
+      );
+    } catch {
+      // Danh sách phê duyệt vẫn hiển thị; chỉ con số tiền về null.
+      return null;
+    }
   }
 
   /**

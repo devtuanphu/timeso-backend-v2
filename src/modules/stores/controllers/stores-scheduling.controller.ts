@@ -80,14 +80,23 @@ export class StoresSchedulingController {
   @ApiQuery({ name: 'storeId', required: false })
   @ApiQuery({ name: 'employeeProfileId', required: false })
   @ApiQuery({ name: 'status', required: false })
+  @ApiQuery({
+    name: 'month',
+    required: false,
+    description: 'YYYY-MM (ngày làm)',
+  })
   async getShiftRegistrationsEarly(
     @Query('storeId') storeId?: string,
     @Query('employeeProfileId') employeeProfileId?: string,
     @Query('status') status?: string,
     @GetUser() user?: any,
+    // Cuối danh sách để giữ thứ tự tham số cũ (spec / nơi gọi trực tiếp).
+    @Query('month') month?: string,
   ) {
     return this.storesService.getShiftRegistrations(
-      { storeId, employeeProfileId, status },
+      month === undefined
+        ? { storeId, employeeProfileId, status }
+        : { storeId, employeeProfileId, status, month },
       user?.userId,
     );
   }
@@ -694,14 +703,23 @@ export class StoresSchedulingController {
   @ApiQuery({ name: 'storeId', required: false })
   @ApiQuery({ name: 'employeeProfileId', required: false })
   @ApiQuery({ name: 'status', required: false })
+  @ApiQuery({
+    name: 'month',
+    required: false,
+    description: 'YYYY-MM (ngày làm)',
+  })
   async getShiftRegistrations(
     @Query('storeId') storeId?: string,
     @Query('employeeProfileId') employeeProfileId?: string,
     @Query('status') status?: string,
     @GetUser() user?: any,
+    // Cuối danh sách để giữ thứ tự tham số cũ (spec / nơi gọi trực tiếp).
+    @Query('month') month?: string,
   ) {
     return this.storesService.getShiftRegistrations(
-      { storeId, employeeProfileId, status },
+      month === undefined
+        ? { storeId, employeeProfileId, status }
+        : { storeId, employeeProfileId, status, month },
       user?.userId,
     );
   }

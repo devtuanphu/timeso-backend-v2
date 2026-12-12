@@ -142,6 +142,7 @@ import {
   resolveRequestedInstant,
   supplementWindow,
 } from '../attendance-time.utils';
+import { createEstimateCostCache } from './payroll.part';
 import {
   applyGrace,
   creditedWorkedMinutes,
@@ -2105,11 +2106,16 @@ export class StoresRequestsPart {
       from,
       to,
     );
-    if (!overtime.length) return leaves;
-    return [...leaves, ...overtime].sort(
+    if (!overtime.length) {
+      await this.tagLeaveEstimatedCost(storeId, leaves);
+      return leaves;
+    }
+    const merged = [...leaves, ...overtime].sort(
       (a: any, b: any) =>
         new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
     );
+    await this.tagLeaveEstimatedCost(storeId, merged);
+    return merged;
     /* return this.leaveRequestRepository.find({
       where,
       order: { createdAt: 'DESC' },
@@ -2121,6 +2127,49 @@ export class StoresRequestsPart {
         'shiftAssignment',
       ],
     }); */
+  }
+
+  /**
+   * Gắn thêm `estimatedCost` (number | null) vào từng dòng của danh sách nghỉ
+   * phép / tăng ca cho màn phê duyệt của chủ (trường chỉ thêm, client cũ bỏ qua):
+   * - "Bổ sung công" (isSupplement, không gắn ca) → null (chưa ước tính được).
+   * - Tăng ca (type OVERTIME, có gắn ca) → đơn giá giờ × số giờ tăng ca (chỉ với
+   *   hợp đồng trả theo giờ; hợp đồng khác → null, xem estimateShiftCost).
+   * - Nghỉ phép / đi trễ / về sớm / nghỉ đột xuất → 0 (không phát sinh chi phí
+   *   mới: ca nghỉ không trả lương, phần đã làm nằm ở ca gốc đã có ngân sách).
+   * Không log số tiền; mọi lỗi tính toán đã được estimateShiftCost nuốt về null.
+   */
+  async tagLeaveEstimatedCost(
+    this: StoresService,
+    storeId: string,
+    rows: any[],
+  ): Promise<void> {
+    if (!rows?.length) return;
+    const cache = createEstimateCostCache();
+    for (const row of rows) {
+      if (row?.isSupplement) {
+        row.estimatedCost = null;
+        continue;
+      }
+      if (String(row?.type ?? '').toUpperCase() !== 'OVERTIME') {
+        row.estimatedCost = 0;
+        continue;
+      }
+      const minutes = overtimeLengthMinutes(row?.startTime, row?.endTime);
+      const hours = minutes != null ? minutes / 60 : 0;
+      row.estimatedCost = await this.estimateShiftCost(
+        {
+          employeeProfileId: row?.employeeProfileId ?? null,
+          storeId,
+          workDate: row?.startDate
+            ? String(row.startDate).slice(0, 10)
+            : null,
+          hours,
+          hourlyOnly: true,
+        },
+        cache,
+      );
+    }
   }
 
   /** Overtime and "bổ sung công" requests of a store as OVERTIME leave rows. */
@@ -2547,6 +2596,9 @@ export class StoresRequestsPart {
       requestedShift: request.requestedShiftId
         ? references.get(request.requestedShiftId) || null
         : null,
+      // Đổi ca không phát sinh chi phí mới (chỉ hoán người/giờ trong ca đã có
+      // ngân sách) → estimatedCost 0. Trường chỉ thêm cho màn phê duyệt của chủ.
+      estimatedCost: 0,
     }));
     return paginated ? { data, page, limit, total } : data;
   }

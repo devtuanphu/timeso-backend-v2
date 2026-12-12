@@ -233,6 +233,12 @@ export interface JobApplicationItemDto {
   appliedPositionName: string | null;
   appliedDepartmentName: string | null;
   /**
+   * Ids of the same snapshot (store role / career department). The owner app
+   * prefills the hire form with them when the application has no posting.
+   */
+  appliedPositionId: string | null;
+  appliedDepartmentId: string | null;
+  /**
    * The posting this application answered, and its title snapshotted at apply
    * time. Null for a store-level application or a legacy build. The title is
    * kept even after the posting is edited, closed, or hard-deleted.
