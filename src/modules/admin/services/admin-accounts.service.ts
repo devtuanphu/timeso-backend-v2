@@ -9,8 +9,38 @@ import { PaginationQueryDto } from '../dto/pagination-query.dto';
 import { AuthenticatedAdmin } from '../strategies/admin-jwt.strategy';
 import { AdminAuditService } from './admin-audit.service';
 import { likeContains } from './ilike.util';
+import { vnLocal } from './analytics-sql.util';
 
 const ACCOUNT_STATUSES = ['active', 'blocked', 'unverified'];
+
+/**
+ * "Last active" (approximation) and most-recent device platform for an account.
+ * `accounts.last_login_at` is never written by the apps, so it cannot be used;
+ * this reconstructs activity from logins/refreshes, business actions,
+ * check-ins and device heartbeats. Joined into both list and detail. All
+ * timestamp sources are normalised to Vietnam wall-clock (naive) so the result
+ * matches the existing `createdAt` serialisation. `user_devices.user_id` is a
+ * varchar holding the account UUID string, so it is joined on `a.id::text`
+ * (never cast the other way, which would throw on any non-UUID row).
+ */
+const LAST_ACTIVE_JOIN = `
+  LEFT JOIN (
+    SELECT account_id, max(at) AS last FROM (
+      SELECT account_id, issued_at AS at FROM account_refresh_tokens WHERE account_id IS NOT NULL
+      UNION ALL
+      SELECT actor_account_id, ${vnLocal('occurred_at')} FROM activity_logs WHERE actor_account_id IS NOT NULL
+      UNION ALL
+      SELECT ep.account_id, att.timestamp FROM attendance_logs att
+        JOIN employee_profiles ep ON ep.id = att.employee_profile_id
+       WHERE att.type = 'CHECK_IN' AND att.deleted_at IS NULL
+    ) z GROUP BY account_id
+  ) la ON la.account_id = a.id
+  LEFT JOIN (
+    SELECT DISTINCT ON (user_id) user_id, platform, last_seen_at
+      FROM user_devices
+     WHERE user_id IS NOT NULL AND is_active = true AND deleted_at IS NULL
+     ORDER BY user_id, last_seen_at DESC NULLS LAST
+  ) dev ON dev.user_id = a.id::text`;
 
 @Injectable()
 export class AdminAccountsService {
@@ -49,6 +79,7 @@ export class AdminAccountsService {
     const rows = await this.dataSource.query(
       `SELECT a.id, a.full_name AS "fullName", a.phone, a.email, a.status,
               a.created_at AS "createdAt", a.last_login_at AS "lastLoginAt",
+              GREATEST(la.last, dev.last_seen_at) AS "lastActiveAt", dev.platform AS platform,
               COALESCE(os.cnt, 0)::int AS "ownedStoreCount",
               COALESCE(ms.cnt, 0)::int AS "membershipCount"
          FROM accounts a
@@ -56,6 +87,7 @@ export class AdminAccountsService {
            ON os.owner_account_id = a.id
          LEFT JOIN (SELECT account_id, count(*) AS cnt FROM employee_profiles WHERE deleted_at IS NULL GROUP BY account_id) ms
            ON ms.account_id = a.id
+         ${LAST_ACTIVE_JOIN}
         WHERE ${whereSql}
         ORDER BY a.created_at DESC
         LIMIT $${limitParam} OFFSET $${offsetParam}`,
@@ -67,9 +99,12 @@ export class AdminAccountsService {
 
   async detail(id: string) {
     const accountRows = await this.dataSource.query(
-      `SELECT id, full_name AS "fullName", phone, email, status,
-              created_at AS "createdAt", last_login_at AS "lastLoginAt"
-         FROM accounts WHERE id = $1 AND deleted_at IS NULL`,
+      `SELECT a.id, a.full_name AS "fullName", a.phone, a.email, a.status,
+              a.created_at AS "createdAt", a.last_login_at AS "lastLoginAt",
+              GREATEST(la.last, dev.last_seen_at) AS "lastActiveAt", dev.platform AS platform
+         FROM accounts a
+         ${LAST_ACTIVE_JOIN}
+        WHERE a.id = $1 AND a.deleted_at IS NULL`,
       [id],
     );
     if (!accountRows.length) {

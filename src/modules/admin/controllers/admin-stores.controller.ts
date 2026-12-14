@@ -14,7 +14,7 @@ import { AdminRoles } from '../decorators/admin-roles.decorator';
 import { GetAdmin } from '../decorators/get-admin.decorator';
 import { AdminRole } from '../entities/admin-account.entity';
 import { AuthenticatedAdmin } from '../strategies/admin-jwt.strategy';
-import { PaginationQueryDto } from '../dto/pagination-query.dto';
+import { StoreQueryDto } from '../dto/store-query.dto';
 
 @Controller('admin/stores')
 @UseGuards(AdminJwtGuard, AdminRolesGuard)
@@ -22,7 +22,7 @@ export class AdminStoresController {
   constructor(private readonly storesService: AdminStoresService) {}
 
   @Get()
-  list(@Query() query: PaginationQueryDto) {
+  list(@Query() query: StoreQueryDto) {
     return this.storesService.list(query);
   }
 

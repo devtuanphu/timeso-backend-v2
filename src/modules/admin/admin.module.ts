@@ -17,12 +17,20 @@ import { AdminStatsService } from './services/admin-stats.service';
 import { AdminStoresService } from './services/admin-stores.service';
 import { AdminAccountsService } from './services/admin-accounts.service';
 import { AdminAdminsService } from './services/admin-admins.service';
+import { AdminAnalyticsService } from './services/admin-analytics.service';
+import { AdminEmployeesService } from './services/admin-employees.service';
+import { AdminRecruitmentService } from './services/admin-recruitment.service';
+import { AdminActivityService } from './services/admin-activity.service';
 import { AdminAuthController } from './controllers/admin-auth.controller';
 import { AdminStatsController } from './controllers/admin-stats.controller';
 import { AdminStoresController } from './controllers/admin-stores.controller';
 import { AdminAccountsController } from './controllers/admin-accounts.controller';
 import { AdminAdminsController } from './controllers/admin-admins.controller';
 import { AdminAuditController } from './controllers/admin-audit.controller';
+import { AdminAnalyticsController } from './controllers/admin-analytics.controller';
+import { AdminEmployeesController } from './controllers/admin-employees.controller';
+import { AdminRecruitmentController } from './controllers/admin-recruitment.controller';
+import { AdminActivityController } from './controllers/admin-activity.controller';
 
 @Module({
   imports: [
@@ -48,6 +56,10 @@ import { AdminAuditController } from './controllers/admin-audit.controller';
     AdminAccountsController,
     AdminAdminsController,
     AdminAuditController,
+    AdminAnalyticsController,
+    AdminEmployeesController,
+    AdminRecruitmentController,
+    AdminActivityController,
   ],
   providers: [
     AdminJwtStrategy,
@@ -60,6 +72,10 @@ import { AdminAuditController } from './controllers/admin-audit.controller';
     AdminStoresService,
     AdminAccountsService,
     AdminAdminsService,
+    AdminAnalyticsService,
+    AdminEmployeesService,
+    AdminRecruitmentService,
+    AdminActivityService,
   ],
 })
 export class AdminModule {}
