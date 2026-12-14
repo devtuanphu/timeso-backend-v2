@@ -742,6 +742,22 @@ export class CareerStructureService {
   // Kỹ năng
   // -------------------------------------------------------------------------
 
+  /**
+   * Kỹ năng xác nhận TỰ ĐỘNG phải có ít nhất một điều kiện: không có điều kiện
+   * thì hệ thống không có mốc nào để tự tính đạt, kỹ năng sẽ kẹt mãi.
+   */
+  private assertAutoHasCondition(
+    confirmation: SkillConfirmation | null | undefined,
+    requirementCount: number,
+  ) {
+    if (confirmation === SkillConfirmation.AUTO && requirementCount === 0) {
+      throw new BadRequestException({
+        code: CAREER_ERRORS.SKILL_AUTO_NEEDS_CONDITION,
+        message: 'Chọn ít nhất một điều kiện khi xác nhận tự động.',
+      });
+    }
+  }
+
   async createSkill(
     storeId: string,
     dto: {
@@ -763,6 +779,7 @@ export class CareerStructureService {
       const name = dto.name.trim();
       await this.assertNameFreeInDepartment(m, 'skill', department.id, name);
       const requirements = normalizeRequirements('skill', dto.requirements);
+      this.assertAutoHasCondition(dto.confirmation, requirements.length);
       const order = await this.orderedIds(m, 'skill', department.id);
       if (order.length >= ORDER.skill.limit) {
         throw this.limitReached(`Tối đa ${ORDER.skill.limit} kỹ năng mỗi bộ phận`);
@@ -808,6 +825,15 @@ export class CareerStructureService {
   ) {
     return this.write(storeId, async (m) => {
       const skill = await this.skill(m, storeId, skillId);
+      // PATCH có thể chỉ đổi confirmation hoặc chỉ đổi requirements: lấy trạng
+      // thái hiệu lực sau cập nhật rồi mới chặn, tránh để kỹ năng tự động nhưng
+      // không còn điều kiện nào (hệ thống sẽ không bao giờ tự xác nhận đạt).
+      const effectiveConfirmation = dto.confirmation ?? skill.confirmation;
+      const effectiveReqCount =
+        dto.requirements !== undefined
+          ? normalizeRequirements('skill', dto.requirements).length
+          : await m.count(CareerRequirement, { where: { skillId: skill.id } });
+      this.assertAutoHasCondition(effectiveConfirmation, effectiveReqCount);
       const targetDepartmentId = dto.departmentId ?? skill.departmentId;
       if (!targetDepartmentId) {
         throw new BadRequestException({

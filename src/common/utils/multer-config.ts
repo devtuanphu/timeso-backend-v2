@@ -123,6 +123,49 @@ export const mixedIdentityMulterConfig = (identityFields: readonly string[]) => 
   },
 });
 
+/**
+ * Hỗ trợ (feedback) attachments. Images/video the owner or staff attaches to a
+ * support ticket. Kept in the PUBLIC `./uploads` dir (served at `/uploads` with
+ * no auth, same as today) so that timeso-staff and older owner builds keep
+ * rendering them with a plain URL — see the residual-risk note in the plan.
+ *
+ * Unlike the generic `multerConfig` this one is strict about type and size:
+ * only JPEG/PNG/MP4 (checked by BOTH mimetype and extension), ≤5MB each, ≤6
+ * files, and returns a 400 (BadRequestException) instead of multer's raw 500.
+ * Filenames are random uuids so an uploaded name cannot collide or traverse.
+ */
+const FEEDBACK_ALLOWED_MIME = ['image/jpeg', 'image/png', 'video/mp4'];
+const FEEDBACK_ALLOWED_EXT = /\.(jpe?g|png|mp4)$/i;
+export const FEEDBACK_MAX_FILES = 6;
+export const FEEDBACK_MAX_FILE_SIZE = 5 * 1024 * 1024;
+
+export const feedbackMulterConfig = {
+  storage: diskStorage({
+    destination: './uploads',
+    filename: (req, file, callback) => {
+      callback(null, `${uuidv4()}${extname(file.originalname).toLowerCase()}`);
+    },
+  }),
+  limits: {
+    fileSize: FEEDBACK_MAX_FILE_SIZE,
+    files: FEEDBACK_MAX_FILES,
+    parts: 20,
+  },
+  fileFilter: (req, file, callback) => {
+    const mimeOk = FEEDBACK_ALLOWED_MIME.includes(file.mimetype);
+    const extOk = FEEDBACK_ALLOWED_EXT.test(file.originalname);
+    if (!mimeOk || !extOk) {
+      return callback(
+        new BadRequestException(
+          'Chỉ đính kèm được ảnh JPEG/PNG hoặc video MP4',
+        ),
+        false,
+      );
+    }
+    callback(null, true);
+  },
+};
+
 export const attendanceMulterConfig = {
   storage: memoryStorage(),
   limits: {

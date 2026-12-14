@@ -46,4 +46,14 @@ export class Feedback extends BaseEntity {
 
   @Column({ name: 'admin_note', type: 'text', nullable: true })
   adminNote: string;
+
+  // ── Hỗ trợ: phản hồi của admin console (additive, nullable) ────────────────
+  @Column({ name: 'reply_text', type: 'text', nullable: true })
+  replyText: string | null;
+
+  @Column({ name: 'replied_by_admin_id', type: 'uuid', nullable: true })
+  repliedByAdminId: string | null;
+
+  @Column({ name: 'replied_at', type: 'timestamptz', nullable: true })
+  repliedAt: Date | null;
 }

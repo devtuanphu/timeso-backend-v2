@@ -72,6 +72,22 @@ export class ShiftAggregationController {
   }
 
   /**
+   * GET /stores/:storeId/home-alerts
+   * Home chủ — thẻ "Cần xử lý ngay": thiếu nhân sự / hiệu quả giảm / vượt quỹ lương.
+   */
+  @StoreOwnerOnly()
+  @Get(':storeId/home-alerts')
+  async getHomeAlerts(
+    @Param('storeId') storeId: string,
+    @GetUser() user: any,
+  ) {
+    return this.aggService.getHomeAlerts({
+      storeId,
+      ownerAccountId: user.userId,
+    });
+  }
+
+  /**
    * GET /stores/:storeId/shifts/month-summary
    * Month summary (ca đủ/thiếu/thiếu nghiêm trọng)
    */

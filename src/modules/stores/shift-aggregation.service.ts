@@ -63,8 +63,10 @@ import {
   toMonthMarker,
   vnDateString,
   vnMiddayInstant,
+  vnMonthOf,
   vnMonthOfDateString,
 } from '../../common/utils/vn-calendar';
+import { MonthlyPayroll } from './entities/monthly-payroll.entity';
 import { SalaryAdjustment } from './entities/salary-adjustment.entity';
 import {
   pickDayOwnerAssignmentIds,
@@ -201,6 +203,43 @@ export interface OperationsSummaryResponse {
   offPlanHours: number;
   earlyArrivalHours: number;
   overtimeHours: number;
+}
+
+/**
+ * Home chủ — thẻ "Cần xử lý ngay" (GET :storeId/home-alerts). Mỗi cảnh báo là
+ * null khi không kích hoạt; `count` = số cảnh báo khác null. Shape ổn định +
+ * additive để owner app cũ không vỡ khi thêm trường.
+ */
+export interface HomeAlertUnderstaffed {
+  /** 'YYYY-MM-DD' VN của ca thiếu gần nhất chưa kết thúc. */
+  date: string;
+  startTime: string;
+  endTime: string;
+  /** Số nhân viên còn thiếu của ca gần nhất. */
+  missingCount: number;
+  /** Tổng số ca thiếu trong 24h tới. */
+  totalUnderstaffedSlots: number;
+}
+
+export interface HomeAlertPerformance {
+  /** Điểm phần trăm (pp) giảm so với tuần trước, 1 chữ số thập phân. */
+  dropPct: number;
+  currentRate: number | null;
+  previousRate: number | null;
+}
+
+export interface HomeAlertSalary {
+  /** % vượt quỹ lương = (dự chi − quỹ) / quỹ × 100, làm tròn. */
+  overPct: number;
+  estimatedPayment: number;
+  salaryFund: number;
+}
+
+export interface HomeAlertsResponse {
+  count: number;
+  understaffed: HomeAlertUnderstaffed | null;
+  performance: HomeAlertPerformance | null;
+  salary: HomeAlertSalary | null;
 }
 
 export interface ShiftSummaryResponse {
@@ -489,6 +528,8 @@ export class ShiftAggregationService {
     private readonly bonusWorkRequestRepo?: Repository<BonusWorkRequest>,
     @InjectRepository(StoreWageRate)
     private readonly wageRateRepo?: Repository<StoreWageRate>,
+    @InjectRepository(MonthlyPayroll)
+    private readonly monthlyPayrollRepo?: Repository<MonthlyPayroll>,
   ) { }
 
   // ── 1. List Shift Slots ────────────────────────────────────────────────────
@@ -888,6 +929,175 @@ export class ShiftAggregationService {
       earlyArrivalHours: hours(earlyArrivalMinutes),
       overtimeHours: hours(overtimeMinutes),
     };
+  }
+
+  // ── 3b. Home alerts ("Cần xử lý ngay") ────────────────────────────────────
+
+  /**
+   * Three owner-facing alerts for the Home "Cần xử lý ngay" card. Owner-scoped
+   * (assertOwnerStoreAccess). All reasoning is in Asia/Ho_Chi_Minh and
+   * cross-midnight shifts are handled explicitly via resolveShiftBoundaries.
+   */
+  async getHomeAlerts(params: {
+    storeId: string;
+    ownerAccountId: string;
+    now?: Date;
+  }): Promise<HomeAlertsResponse> {
+    const { storeId } = params;
+    await this.assertOwnerStoreAccess(storeId, params.ownerAccountId);
+    const now = params.now ?? new Date();
+
+    const [understaffed, performance, salary] = await Promise.all([
+      this.computeUnderstaffedAlert(storeId, params.ownerAccountId, now),
+      this.computePerformanceAlert(storeId, params.ownerAccountId, now),
+      this.computeSalaryAlert(storeId, now),
+    ]);
+
+    const count = [understaffed, performance, salary].filter(
+      (a) => a !== null,
+    ).length;
+    return { count, understaffed, performance, salary };
+  }
+
+  /**
+   * Nearest shift slot, within the next 24h and not yet ended (VN,
+   * cross-midnight aware), that is still understaffed (assigned < required).
+   */
+  private async computeUnderstaffedAlert(
+    storeId: string,
+    ownerAccountId: string,
+    now: Date,
+  ): Promise<HomeAlertUnderstaffed | null> {
+    // Start one VN day earlier so a cross-midnight shift that began yesterday
+    // and has not ended yet (e.g. 22:00→05:00) is still considered.
+    const fromVn = vnDateString(new Date(now.getTime() - 24 * 60 * 60 * 1000));
+    const tomorrowVn = vnDateString(new Date(now.getTime() + 24 * 60 * 60 * 1000));
+    const { data } = await this.getShiftSlots({
+      storeId,
+      ownerAccountId,
+      from: fromVn,
+      to: tomorrowVn,
+      limit: 200,
+    });
+    const horizon = now.getTime() + 24 * 60 * 60 * 1000;
+    const candidates = data
+      .map((slot) => {
+        const { start, end } = resolveShiftBoundaries(
+          slot.workDate,
+          slot.startTime,
+          slot.endTime,
+        );
+        return { slot, start, end };
+      })
+      .filter(
+        (c) =>
+          c.start !== null &&
+          c.end !== null &&
+          // not yet ended
+          c.end.getTime() > now.getTime() &&
+          // starts within the next 24h (ongoing slots have start <= now)
+          c.start.getTime() <= horizon &&
+          // still short-staffed
+          (c.slot.insufficientCount ?? 0) > 0,
+      )
+      .sort((a, b) => a.start!.getTime() - b.start!.getTime());
+
+    if (candidates.length === 0) return null;
+    const nearest = candidates[0];
+    return {
+      date: nearest.slot.workDate,
+      startTime: nearest.slot.startTime,
+      endTime: nearest.slot.endTime,
+      missingCount: nearest.slot.insufficientCount,
+      totalUnderstaffedSlots: candidates.length,
+    };
+  }
+
+  /**
+   * Task-completion rate this ISO week (Mon→today) vs the previous FULL week
+   * (Mon→Sun). dropPct is the percentage-point fall, 1 decimal; alert only when
+   * it fell and both weeks actually had due shifts (otherwise the rate is noise).
+   */
+  private async computePerformanceAlert(
+    storeId: string,
+    ownerAccountId: string,
+    now: Date,
+  ): Promise<HomeAlertPerformance | null> {
+    const todayVn = vnDateString(now);
+    const mondayThisWeek = this.vnMondayOfWeek(todayVn);
+    const prevMonday = this.addVnDays(mondayThisWeek, -7);
+    const prevSunday = this.addVnDays(mondayThisWeek, -1);
+
+    const [current, previous] = await Promise.all([
+      this.getOperationsSummary({
+        storeId,
+        ownerAccountId,
+        from: mondayThisWeek,
+        to: todayVn,
+        now,
+      }),
+      this.getOperationsSummary({
+        storeId,
+        ownerAccountId,
+        from: prevMonday,
+        to: prevSunday,
+        now,
+      }),
+    ]);
+
+    if (
+      current.dueShifts <= 0 ||
+      previous.dueShifts <= 0 ||
+      current.taskCompletionRate === null ||
+      previous.taskCompletionRate === null
+    ) {
+      return null;
+    }
+    const dropPct =
+      Math.round((previous.taskCompletionRate - current.taskCompletionRate) * 10) /
+      10;
+    if (dropPct <= 0) return null;
+    return {
+      dropPct,
+      currentRate: current.taskCompletionRate,
+      previousRate: previous.taskCompletionRate,
+    };
+  }
+
+  /**
+   * Estimated payroll vs salary fund for the current VN month — the same
+   * per-store numbers HomeSalaryCostCard shows. No alert if the fund is unset.
+   */
+  private async computeSalaryAlert(
+    storeId: string,
+    now: Date,
+  ): Promise<HomeAlertSalary | null> {
+    if (!this.monthlyPayrollRepo) return null;
+    const monthMarker = toMonthMarker(vnMonthOf(now));
+    const payroll = await this.monthlyPayrollRepo.findOne({
+      where: { storeId, month: monthMarker },
+    });
+    if (!payroll) return null;
+    const estimatedPayment = Number(payroll.estimatedPayment || 0);
+    const salaryFund = Number(payroll.salaryFund || 0);
+    if (salaryFund <= 0 || estimatedPayment <= salaryFund) return null;
+    const overPct = Math.round(((estimatedPayment - salaryFund) / salaryFund) * 100);
+    return { overPct, estimatedPayment, salaryFund };
+  }
+
+  /** Monday ('YYYY-MM-DD') of the ISO week containing the given VN date. */
+  private vnMondayOfWeek(dateVn: string): string {
+    const d = new Date(`${dateVn}T00:00:00Z`);
+    const dow = d.getUTCDay(); // 0=Sun..6=Sat
+    const isoDow = dow === 0 ? 7 : dow;
+    return this.addVnDays(dateVn, -(isoDow - 1));
+  }
+
+  /** Add whole days to a 'YYYY-MM-DD' date, returning 'YYYY-MM-DD'. */
+  private addVnDays(dateVn: string, days: number): string {
+    const d = new Date(`${dateVn}T00:00:00Z`);
+    d.setUTCDate(d.getUTCDate() + days);
+    return d.toISOString().slice(0, 10);
   }
 
   // ── 4. Month Summary ─────────────────────────────────────────────────────

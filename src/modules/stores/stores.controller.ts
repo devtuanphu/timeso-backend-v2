@@ -35,7 +35,9 @@ import { StoreResponseDto, EmployeeTypeResponseDto, StoreRoleResponseDto, Employ
 import { resolveStoreRevenueDateRange, validateStoreReportDate } from './store-report-date.utils';
 import { AssignAssetDto, ReturnAssetDto, ExchangeAssetDto, ReassignAssetDto } from './dto/employee-asset.dto';
 import { FileFieldsInterceptor, FileInterceptor, AnyFilesInterceptor, FilesInterceptor } from '@nestjs/platform-express';
-import { contractFileMulterConfig, identityImageUrl, mixedIdentityMulterConfig, multerConfig } from '../../common/utils/multer-config';
+import { contractFileMulterConfig, feedbackMulterConfig, identityImageUrl, mixedIdentityMulterConfig, multerConfig } from '../../common/utils/multer-config';
+import { CreateFeedbackDto } from './dto/create-feedback.dto';
+import { Feedback } from './entities/feedback.entity';
 import { contractFileContentType } from '../../common/utils/contract-file';
 import { AssetMultipartInterceptor, ProductMultipartInterceptor } from './interceptors/multipart.interceptor';
 import { InjectQueue } from '@nestjs/bullmq';
@@ -449,6 +451,28 @@ export class StoresController {
     if (!storeId) throw new BadRequestException('storeId is required');
     await this.assertStoreMember(storeId, user);
     return this.storesService.getFeedbackLeaderboard(storeId);
+  }
+
+  // Hỗ trợ — vé của chính người gọi (MUST be above @Get(':id'))
+  @Get('my-feedbacks')
+  @ApiOperation({ summary: 'Danh sách vé Hỗ trợ của chính mình' })
+  @ApiQuery({ name: 'limit', required: false })
+  @ApiQuery({ name: 'cursor', required: false })
+  async getMyFeedbacks(
+    @GetUser() user: any,
+    @Query('limit') limit?: string,
+    @Query('cursor') cursor?: string,
+  ) {
+    return this.storesService.getMyFeedbacks(user?.userId, {
+      limit: limit ? parseInt(limit, 10) : undefined,
+      cursor,
+    });
+  }
+
+  @Get('my-feedbacks/:id')
+  @ApiOperation({ summary: 'Chi tiết vé Hỗ trợ của chính mình' })
+  async getMyFeedbackDetail(@GetUser() user: any, @Param('id') id: string) {
+    return this.storesService.getMyFeedbackDetail(user?.userId, id);
   }
 
   // KPI Task Management (MUST be above @Get(':id') to avoid route collision)
@@ -3073,15 +3097,20 @@ export class StoresController {
 
   // Feedback
   @Post('feedbacks')
-  @UseInterceptors(AnyFilesInterceptor(multerConfig))
+  @UseInterceptors(FilesInterceptor('files', 6, feedbackMulterConfig))
   @ApiConsumes('multipart/form-data')
   @ApiOperation({ summary: 'Gửi góp ý / feedback' })
   async createFeedback(
-    @Body() body: any,
+    @Body() body: CreateFeedbackDto,
     @UploadedFiles() files: Express.Multer.File[],
     @GetUser() user: any,
   ) {
-    const data = { ...body };
+    // Tenancy: when a store is named, the caller must own it or be an employed
+    // member (same rule as reading the store's feedback). Throws 403 otherwise.
+    if (body.storeId) {
+      await this.storesService.resolveStoreViewer(body.storeId, user?.userId);
+    }
+    const data: Partial<Feedback> = { ...body };
     if (user?.userId) data.accountId = user.userId;
     return this.storesService.createFeedback(data, files);
   }

@@ -9777,14 +9777,34 @@ export class StoresService {
 
   // Feedback Management
   async createFeedback(data: Partial<Feedback>, files?: Express.Multer.File[]) {
+    // Tenancy on the attributed employee profile: if the caller names an
+    // employee_profiles id, it must be the caller's own profile (and belong to
+    // the named store when storeId is also given). Otherwise anyone could
+    // attribute feedback to another employee.
+    if (data.employeeProfileId) {
+      const profile = await this.profileRepository.findOne({
+        where: { id: data.employeeProfileId },
+        select: ['id', 'accountId', 'storeId'],
+      });
+      if (!profile || profile.accountId !== data.accountId) {
+        throw new ForbiddenException('Hồ sơ nhân viên không thuộc về bạn');
+      }
+      if (data.storeId && profile.storeId !== data.storeId) {
+        throw new ForbiddenException('Hồ sơ nhân viên không thuộc cửa hàng này');
+      }
+    }
+
     const attachments: string[] = [];
     if (files && files.length > 0) {
+      // Attachments stay in the PUBLIC /uploads dir (served statically, no auth)
+      // so staff and old owner builds keep rendering them with a plain URL.
       files.forEach((file) => {
         attachments.push(`/uploads/${file.filename}`);
       });
     }
 
-    // Parse categories if string
+    // Parse categories if string (staff/old owner send a JSON string; the owner
+    // Hỗ trợ DTO already delivers a string[]).
     let categories = data.categories;
     if (typeof categories === 'string') {
       try {
@@ -9794,6 +9814,16 @@ export class StoresService {
       }
     }
 
+    // Require signal: at least one category OR non-empty content. An empty
+    // ticket is never useful and would just clutter the admin console.
+    const hasCategory = Array.isArray(categories) && categories.length > 0;
+    const hasContent = !!data.content && data.content.trim().length > 0;
+    if (!hasCategory && !hasContent) {
+      throw new BadRequestException(
+        'Vui lòng chọn ít nhất một nhóm vấn đề hoặc nhập nội dung',
+      );
+    }
+
     const feedback = this.feedbackRepository.create({
       ...data,
       categories,
@@ -9801,6 +9831,92 @@ export class StoresService {
         attachments.length > 0 ? attachments : data.attachments || [],
     });
     return this.feedbackRepository.save(feedback);
+  }
+
+  /**
+   * Hỗ trợ — vé của chính người gọi (owner app "Lịch sử"). Chỉ trả vé có
+   * account_id = accountId, mới nhất trước, phân trang bằng cursor = createdAt
+   * ISO của phần tử cuối trang trước. Không bao giờ lộ adminNote hay email admin.
+   */
+  async getMyFeedbacks(
+    accountId: string | undefined,
+    opts: { limit?: number; cursor?: string },
+  ) {
+    if (!accountId) throw new ForbiddenException('Bạn chưa đăng nhập');
+    const limit = Math.min(Math.max(opts.limit ?? 20, 1), 50);
+    const qb = this.feedbackRepository
+      .createQueryBuilder('f')
+      .where('f.accountId = :accountId', { accountId })
+      .orderBy('f.createdAt', 'DESC')
+      .take(limit + 1);
+    if (opts.cursor) {
+      const cursorDate = new Date(opts.cursor);
+      if (!isNaN(cursorDate.getTime())) {
+        qb.andWhere('f.createdAt < :cursor', { cursor: cursorDate });
+      }
+    }
+    const rows = await qb.getMany();
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const items = await this.mapFeedbacksToTicketResponse(page);
+    return {
+      items,
+      nextCursor:
+        hasMore && page.length
+          ? page[page.length - 1].createdAt.toISOString()
+          : null,
+    };
+  }
+
+  async getMyFeedbackDetail(accountId: string | undefined, id: string) {
+    if (!accountId) throw new ForbiddenException('Bạn chưa đăng nhập');
+    const feedback = await this.feedbackRepository.findOne({ where: { id } });
+    // 404 (not 403) when the vé belongs to someone else: do not reveal it exists.
+    if (!feedback || feedback.accountId !== accountId) {
+      throw new NotFoundException('Không tìm thấy vé hỗ trợ');
+    }
+    const [mapped] = await this.mapFeedbacksToTicketResponse([feedback]);
+    return mapped;
+  }
+
+  /**
+   * Shared response shape for the owner Hỗ trợ screens. Resolves the admin
+   * replier (full_name only; admin_accounts has no avatar) in one query, and
+   * deliberately omits adminNote and the admin email.
+   */
+  private async mapFeedbacksToTicketResponse(feedbacks: Feedback[]) {
+    const adminIds = Array.from(
+      new Set(feedbacks.map((f) => f.repliedByAdminId).filter((x): x is string => !!x)),
+    );
+    const adminNameById = new Map<string, string>();
+    if (adminIds.length) {
+      const admins: { id: string; full_name: string | null }[] =
+        await this.dataSource.query(
+          `SELECT id, full_name FROM admin_accounts WHERE id = ANY($1::uuid[])`,
+          [adminIds],
+        );
+      admins.forEach((a) => adminNameById.set(a.id, a.full_name || 'Timeso'));
+    }
+    return feedbacks.map((f) => ({
+      id: f.id,
+      categories: f.categories || [],
+      content: f.content || null,
+      attachments: f.attachments || [],
+      status: f.status,
+      createdAt: f.createdAt,
+      reply: f.replyText
+        ? {
+            text: f.replyText,
+            repliedAt: f.repliedAt,
+            replier: {
+              displayName: f.repliedByAdminId
+                ? adminNameById.get(f.repliedByAdminId) || 'Timeso'
+                : 'Timeso',
+              avatarUrl: null as string | null,
+            },
+          }
+        : null,
+    }));
   }
 
   async getFeedbacks(
