@@ -36,7 +36,7 @@ const LAST_ACTIVE_JOIN = `
     ) z GROUP BY account_id
   ) la ON la.account_id = a.id
   LEFT JOIN (
-    SELECT DISTINCT ON (user_id) user_id, platform, last_seen_at
+    SELECT DISTINCT ON (user_id) user_id, platform, last_seen_at, app_version
       FROM user_devices
      WHERE user_id IS NOT NULL AND is_active = true AND deleted_at IS NULL
      ORDER BY user_id, last_seen_at DESC NULLS LAST
@@ -78,6 +78,7 @@ export class AdminAccountsService {
     const offsetParam = params.length + 2;
     const rows = await this.dataSource.query(
       `SELECT a.id, a.full_name AS "fullName", a.phone, a.email, a.status,
+              a.avatar AS "avatarUrl", a.gender,
               a.created_at AS "createdAt", a.last_login_at AS "lastLoginAt",
               GREATEST(la.last, dev.last_seen_at) AS "lastActiveAt", dev.platform AS platform,
               COALESCE(os.cnt, 0)::int AS "ownedStoreCount",
@@ -100,8 +101,15 @@ export class AdminAccountsService {
   async detail(id: string) {
     const accountRows = await this.dataSource.query(
       `SELECT a.id, a.full_name AS "fullName", a.phone, a.email, a.status,
+              a.avatar AS "avatarUrl", a.gender,
+              -- date column: format in SQL so the driver does not turn it into a
+              -- JS Date at server-local midnight (shifts the day in UTC JSON).
+              to_char(a.birthday, 'YYYY-MM-DD') AS birthday,
+              a.marital_status AS "maritalStatus",
+              a.address, a.district, a.city,
               a.created_at AS "createdAt", a.last_login_at AS "lastLoginAt",
-              GREATEST(la.last, dev.last_seen_at) AS "lastActiveAt", dev.platform AS platform
+              GREATEST(la.last, dev.last_seen_at) AS "lastActiveAt", dev.platform AS platform,
+              dev.app_version AS "appVersion"
          FROM accounts a
          ${LAST_ACTIVE_JOIN}
         WHERE a.id = $1 AND a.deleted_at IS NULL`,
