@@ -275,6 +275,12 @@ export interface PayrollAdjustmentChange {
   delta: number;
   /** Tổng của dòng trong tháng sau lần tính này. */
   total: number;
+  /**
+   * Tổng cả tháng của chiều này sau lần tính, khớp ô "Thưởng" / "Vi phạm" của
+   * app: thưởng = thưởng theo khoản + dòng cộng của mẫu phiếu; vi phạm = phạt
+   * + khấu trừ khác + dòng trừ của mẫu phiếu (không gồm ứng lương).
+   */
+  monthTotal: number;
 }
 
 type AdjustmentSnapshot = Record<
@@ -3341,6 +3347,15 @@ export class StoresPayrollPart {
         }
         const prev = row.adjustmentSnapshot as AdjustmentSnapshot | null;
         await repo.update(row.id, { adjustmentSnapshot: next });
+        // `row` vừa được upsertEmployeePayslip ghi trong cùng transaction nên đã
+        // là số mới; tính như app (describePayslipTotals / payslipBonusTotal).
+        const counted = countedPayslipDeductions(row);
+        const monthTotals = {
+          FINE: counted.penalty + counted.otherDeductions + counted.extraDeductions,
+          BONUS:
+            Math.round(Number(row.bonus) || 0) +
+            payslipExtraTotals(readPayslipRowsSnapshot(row.payslipRows)).additions,
+        };
         if (prev) {
           for (const key of new Set([...Object.keys(prev), ...Object.keys(next)])) {
             const before = prev[key];
@@ -3357,7 +3372,13 @@ export class StoresPayrollPart {
               before.label !== after.label;
             if (!occurrenceChanged) continue;
             const ref = after ?? before!;
-            changes.push({ kind: ref.kind, label: ref.label, delta, total: after?.amount ?? 0 });
+            changes.push({
+              kind: ref.kind,
+              label: ref.label,
+              delta,
+              total: after?.amount ?? 0,
+              monthTotal: monthTotals[ref.kind],
+            });
           }
         }
       }
@@ -3408,8 +3429,14 @@ export class StoresPayrollPart {
         const sign = fine ? '−' : '+';
         const added = change.delta > 0;
         const amount = `${added ? sign : fine ? '+' : '−'}${vnMoney(Math.abs(change.delta))}đ`;
-        const total = change.total ? `${sign}${vnMoney(change.total)}đ` : '0đ';
-        const content = `${added ? '' : 'Điều chỉnh '}${amount}${day ? ` · ngày ${day}` : ''}. Tạm tính tháng ${input.month.month}: ${total}.`;
+        const money = (value: number) => (value ? `${sign}${vnMoney(value)}đ` : '0đ');
+        // Tổng cả tháng của chiều này (khớp ô Thưởng / Vi phạm trong app), kèm
+        // tổng riêng của khoản vừa đổi. Trước đây chỉ có tổng của khoản nhưng
+        // ghi "Tạm tính tháng" nên đọc như tổng vi phạm cả tháng.
+        const content =
+          `${added ? '' : 'Điều chỉnh '}${amount}${day ? ` · ngày ${day}` : ''}. ` +
+          `Tổng ${fine ? 'vi phạm' : 'thưởng'} tháng ${input.month.month}: ${money(change.monthTotal)} ` +
+          `(${change.label}: ${money(change.total)}).`;
         const metadata = {
           type: 'PAYROLL_ADJUSTMENT',
           employeeProfileId: input.employeeProfileId,
