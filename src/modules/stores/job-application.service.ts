@@ -359,6 +359,7 @@ export class JobApplicationService {
     let appliedDepartmentId: string | null = null;
     let postingId: string | null = null;
     let postingTitle: string | null = null;
+    let answers: { question: string; answer: string }[] | null = null;
     if (dto.postingId) {
       // E8 OVERRIDE: the posting is authoritative. Its position/department are
       // snapshotted onto the application and any client `appliedPositionId` is
@@ -374,6 +375,7 @@ export class JobApplicationService {
           'positionId',
           'departmentId',
           'title',
+          'customQuestions',
         ],
       });
       // findOne excludes soft-deleted postings: a deleted posting reads as 404.
@@ -398,6 +400,21 @@ export class JobApplicationService {
       appliedDepartmentId = posting.departmentId ?? null;
       postingId = posting.id;
       postingTitle = posting.title;
+      // D5: pair each answer with the posting's question text BY INDEX and keep
+      // that snapshot, so a later edit of the questions cannot re-caption an
+      // already-submitted answer. The question text comes from the posting, not
+      // the client; blank answers are dropped so an untouched field is not kept.
+      if (dto.answers?.length) {
+        const paired = dto.answers
+          .map((answer, index) => ({
+            question: posting.customQuestions?.[index] ?? '',
+            answer,
+          }))
+          // An answer with no matching question (extra index, or a posting
+          // with no questions) is dropped: it would show uncaptioned.
+          .filter((entry) => entry.answer && entry.question);
+        answers = paired.length ? paired : null;
+      }
     } else if (dto.appliedPositionId) {
       const role = await this.storeRoleRepository().findOne({
         where: { id: dto.appliedPositionId, storeId, isActive: true },
@@ -431,6 +448,7 @@ export class JobApplicationService {
           appliedDepartmentId,
           postingId,
           postingTitle,
+          answers,
           status: JobApplicationStatus.PENDING,
         }),
       );
@@ -1576,6 +1594,7 @@ export class JobApplicationService {
       appliedDepartmentId: row.appliedDepartmentId ?? null,
       postingId: row.postingId ?? null,
       postingTitle: row.postingTitle ?? null,
+      answers: row.answers ?? null,
       formerEmployment,
     };
   }
@@ -1619,6 +1638,9 @@ const redactedContact = ({ keepSelfie = false }: { keepSelfie?: boolean } = {}) 
   gender: null,
   birthday: null,
   address: null,
+  // R5: the custom-question answers are applicant-authored personal data too,
+  // redacted on the same condition as the other contact fields.
+  answers: null,
   // Clearing `selfie_path` orphans a file unless the caller deletes it after
   // the update. `withdraw` does; rejection keeps the selfie until retention,
   // and the retention sweep clears selfies itself in `purgeStaleSelfies`.

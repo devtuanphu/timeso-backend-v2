@@ -10,6 +10,7 @@ import { In, IsNull, Not, Repository } from 'typeorm';
 
 import { vnDateString } from '../../common/utils/vn-calendar';
 import {
+  JobInterviewSchedule,
   JobPosting,
   JobPostingStatus,
   JobPostingWorkSchedule,
@@ -24,6 +25,7 @@ import { StoreDepartment } from './entities/store-department.entity';
 import {
   ChangeJobPostingStatusDto,
   CreateJobPostingDto,
+  InterviewScheduleDto,
   JobPostingPageDto,
   JobPostingView,
   ListJobPostingsQueryDto,
@@ -33,6 +35,13 @@ import {
   UpdateJobPostingDto,
   WorkScheduleDto,
 } from './dto/job-posting.dto';
+
+/** Store fields the owner card/detail needs (D6). */
+interface StoreMeta {
+  name: string;
+  avatarUrl: string | null;
+  addressLine: string | null;
+}
 
 /** Applications that occupy one of a posting's slots (F10: excludes REJECTED/CANCELLED). */
 const ACTIVE_APPLICATION_STATUSES = [
@@ -99,7 +108,8 @@ export class JobPostingService {
   ): Promise<Store> {
     const store = await this.storeRepository.findOne({
       where: { id: storeId },
-      select: ['id', 'ownerAccountId', 'name', 'status'],
+      // avatarUrl/addressLine feed the owner card header (D6).
+      select: ['id', 'ownerAccountId', 'name', 'status', 'avatarUrl', 'addressLine'],
     });
     if (!store) throw new NotFoundException('Cửa hàng không tồn tại');
     if (!ownerAccountId || store.ownerAccountId !== ownerAccountId) {
@@ -138,9 +148,15 @@ export class JobPostingService {
       });
     }
 
+    const ageMin = dto.ageMin ?? null;
+    const ageMax = dto.ageMax ?? null;
+    this.assertAgePair(ageMin, ageMax);
+    const interviewSchedule = normalizeInterview(dto.interviewSchedule);
+
     const status = dto.status ?? JobPostingStatus.DRAFT;
     if (status === JobPostingStatus.PUBLISHED) {
       this.assertNotExpired(dto.endDate);
+      this.assertInterviewNotPast(interviewSchedule);
     }
 
     const saved = await this.postingRepository.save(
@@ -163,12 +179,40 @@ export class JobPostingService {
         description: dto.description,
         minEducation: dto.minEducation ?? null,
         minExperience: dto.minExperience ?? null,
+        ageMin,
+        ageMax,
+        genders: normalizeStringArray(dto.genders),
+        industry: dto.industry ?? null,
+        images: normalizeStringArray(dto.images),
+        customQuestions: normalizeStringArray(dto.customQuestions),
+        interviewSchedule,
         status,
         publishedAt: status === JobPostingStatus.PUBLISHED ? new Date() : null,
       }),
     );
 
-    return this.toOwnerItem(saved, store.name, 0);
+    return this.toOwnerItem(saved, storeMetaOf(store), 0);
+  }
+
+  /**
+   * D3: owner-only image upload. The multer config already rejects non-JPEG/PNG
+   * and oversized/too-many files with a 400; this returns the relative public
+   * paths the CreateJobPostingDto `images` allowlist accepts. No posting row is
+   * touched — the owner attaches the returned paths on create/update.
+   */
+  async uploadImages(
+    storeId: string,
+    ownerAccountId: string,
+    files: Express.Multer.File[] | undefined,
+  ): Promise<{ paths: string[] }> {
+    await this.assertStoreOwner(storeId, ownerAccountId);
+    if (!files?.length) {
+      throw new BadRequestException({
+        code: 'JOB_POSTING_IMAGE_REQUIRED',
+        message: 'Vui lòng chọn ít nhất một ảnh.',
+      });
+    }
+    return { paths: files.map((file) => `/uploads/${file.filename}`) };
   }
 
   async update(
@@ -213,6 +257,37 @@ export class JobPostingService {
     if (dto.workSchedule !== undefined) {
       posting.workSchedule = normalizeSchedule(dto.workSchedule);
     }
+    // Tuyển dụng v2: undefined = keep, null = clear, value = set.
+    if (dto.ageMin !== undefined) posting.ageMin = dto.ageMin ?? null;
+    if (dto.ageMax !== undefined) posting.ageMax = dto.ageMax ?? null;
+    // Re-validate the age PAIR on the merged values, so a partial edit cannot
+    // leave one bound set and the other null, or min > max.
+    this.assertAgePair(posting.ageMin, posting.ageMax);
+    if (dto.genders !== undefined) {
+      posting.genders = normalizeStringArray(dto.genders);
+    }
+    if (dto.industry !== undefined) posting.industry = dto.industry ?? null;
+    if (dto.images !== undefined) {
+      posting.images = normalizeStringArray(dto.images);
+    }
+    if (dto.customQuestions !== undefined) {
+      posting.customQuestions = normalizeStringArray(dto.customQuestions);
+    }
+    const previousInterviewDate = posting.interviewSchedule?.date ?? null;
+    if (dto.interviewSchedule !== undefined) {
+      posting.interviewSchedule = normalizeInterview(dto.interviewSchedule);
+    }
+    // A published posting must not be given a NEW past interview date. An
+    // unchanged date is left alone: once the interview day passes, the owner
+    // must still be able to edit other fields (older builds never send
+    // interviewSchedule at all, so checking the stored value would lock them out).
+    if (
+      posting.status === JobPostingStatus.PUBLISHED &&
+      posting.interviewSchedule &&
+      posting.interviewSchedule.date !== previousInterviewDate
+    ) {
+      this.assertInterviewNotPast(posting.interviewSchedule);
+    }
     // Re-snapshot the position only if it actually changed.
     if (dto.positionId !== undefined && dto.positionId !== posting.positionId) {
       const resolved = await this.resolvePosition(storeId, dto.positionId);
@@ -224,7 +299,7 @@ export class JobPostingService {
 
     const saved = await this.postingRepository.save(posting);
     const applicantCount = (await this.applicantCounts([saved.id])).get(saved.id) ?? 0;
-    return this.toOwnerItem(saved, store.name, applicantCount);
+    return this.toOwnerItem(saved, storeMetaOf(store), applicantCount);
   }
 
   async changeStatus(
@@ -244,7 +319,10 @@ export class JobPostingService {
       });
     }
     if (target === JobPostingStatus.PUBLISHED) {
+      // loadOwned returns the full row, so age/interview are present here.
       this.assertNotExpired(posting.endDate);
+      this.assertAgePair(posting.ageMin, posting.ageMax);
+      this.assertInterviewNotPast(posting.interviewSchedule);
     }
 
     const patch: Partial<JobPosting> = { status: target };
@@ -269,7 +347,7 @@ export class JobPostingService {
 
     const fresh = await this.loadOwned(storeId, postingId);
     const applicantCount = (await this.applicantCounts([postingId])).get(postingId) ?? 0;
-    return this.toOwnerItem(fresh, store.name, applicantCount);
+    return this.toOwnerItem(fresh, storeMetaOf(store), applicantCount);
   }
 
   async remove(
@@ -317,14 +395,15 @@ export class JobPostingService {
       .getMany();
 
     const page = rows.slice(0, query.limit);
-    const storeNames = await this.storeNamesOf(
+    const storeMetas = await this.storesMetaOf(
       [...new Set(page.map((row) => row.storeId))],
     );
     return this.toOwnerPage(
       page,
       rows.length > query.limit,
       query,
-      (storeId) => storeNames.get(storeId) ?? '',
+      (storeId) =>
+        storeMetas.get(storeId) ?? { name: '', avatarUrl: null, addressLine: null },
     );
   }
 
@@ -348,12 +427,8 @@ export class JobPostingService {
       .getMany();
 
     const page = rows.slice(0, query.limit);
-    return this.toOwnerPage(
-      page,
-      rows.length > query.limit,
-      query,
-      () => store.name,
-    );
+    const meta = storeMetaOf(store);
+    return this.toOwnerPage(page, rows.length > query.limit, query, () => meta);
   }
 
   async getForOwner(
@@ -364,7 +439,7 @@ export class JobPostingService {
     const store = await this.assertStoreOwner(storeId, ownerAccountId);
     const posting = await this.loadOwned(storeId, postingId);
     const applicantCount = (await this.applicantCounts([postingId])).get(postingId) ?? 0;
-    return this.toOwnerItem(posting, store.name, applicantCount);
+    return this.toOwnerItem(posting, storeMetaOf(store), applicantCount);
   }
 
   // ─── staff: read (open postings only) ─────────────────────────────────────
@@ -532,34 +607,65 @@ export class JobPostingService {
     return counts;
   }
 
-  private async storeNamesOf(
+  /** One query for every store's card meta (D6, no N+1). */
+  private async storesMetaOf(
     storeIds: string[],
-  ): Promise<Map<string, string>> {
-    const names = new Map<string, string>();
-    if (!storeIds.length) return names;
+  ): Promise<Map<string, StoreMeta>> {
+    const metas = new Map<string, StoreMeta>();
+    if (!storeIds.length) return metas;
     const stores = await this.storeRepository.find({
       where: { id: In(storeIds) },
-      select: ['id', 'name'],
+      select: ['id', 'name', 'avatarUrl', 'addressLine'],
     });
-    for (const store of stores) names.set(store.id, store.name);
-    return names;
+    for (const store of stores) metas.set(store.id, storeMetaOf(store));
+    return metas;
   }
 
   private async toOwnerPage(
     page: JobPosting[],
     hasMore: boolean,
     query: { page: number; limit: number },
-    storeNameOf: (storeId: string) => string,
+    storeMetaFor: (storeId: string) => StoreMeta,
   ): Promise<JobPostingPageDto<OwnerJobPostingDto>> {
     const counts = await this.applicantCounts(page.map((row) => row.id));
     return {
       items: page.map((row) =>
-        this.toOwnerItem(row, storeNameOf(row.storeId), counts.get(row.id) ?? 0),
+        this.toOwnerItem(row, storeMetaFor(row.storeId), counts.get(row.id) ?? 0),
       ),
       page: query.page,
       limit: query.limit,
       hasMore,
     };
+  }
+
+  /** Age pairing: both null, or both set with min <= max (bounds by the DTO). */
+  private assertAgePair(ageMin: number | null, ageMax: number | null): void {
+    const bothNull = ageMin === null && ageMax === null;
+    const bothSet = ageMin !== null && ageMax !== null;
+    if (!bothNull && !bothSet) {
+      throw new BadRequestException({
+        code: 'JOB_POSTING_INVALID_AGE',
+        message: 'Tuổi tối thiểu và tối đa phải cùng có hoặc cùng bỏ trống.',
+      });
+    }
+    if (bothSet && (ageMin as number) > (ageMax as number)) {
+      throw new BadRequestException({
+        code: 'JOB_POSTING_INVALID_AGE',
+        message: 'Tuổi tối thiểu không được lớn hơn tuổi tối đa.',
+      });
+    }
+  }
+
+  /** A published posting's interview date may not be in the past (VN day). */
+  private assertInterviewNotPast(
+    schedule: JobInterviewSchedule | null,
+  ): void {
+    if (schedule && schedule.date < vnDateString()) {
+      throw new BadRequestException({
+        code: 'JOB_POSTING_INTERVIEW_PAST',
+        message: 'Ngày phỏng vấn không được ở trong quá khứ.',
+      });
+    }
   }
 
   private isExpired(posting: JobPosting): boolean {
@@ -571,13 +677,15 @@ export class JobPostingService {
 
   private toOwnerItem(
     posting: JobPosting,
-    storeName: string,
+    storeMeta: StoreMeta,
     applicantCount: number,
   ): OwnerJobPostingDto {
     return {
       id: posting.id,
       storeId: posting.storeId,
-      storeName,
+      storeName: storeMeta.name,
+      storeAvatarUrl: storeMeta.avatarUrl,
+      storeAddress: storeMeta.addressLine,
       createdById: posting.createdById,
       title: posting.title,
       positionId: posting.positionId,
@@ -599,6 +707,13 @@ export class JobPostingService {
       publishedAt: posting.publishedAt
         ? posting.publishedAt.toISOString()
         : null,
+      ageMin: posting.ageMin ?? null,
+      ageMax: posting.ageMax ?? null,
+      genders: posting.genders ?? null,
+      industry: posting.industry ?? null,
+      images: posting.images ?? null,
+      customQuestions: posting.customQuestions ?? null,
+      interviewSchedule: posting.interviewSchedule ?? null,
       isExpired: this.isExpired(posting),
       applicantCount,
       createdAt: posting.createdAt.toISOString(),
@@ -627,6 +742,13 @@ export class JobPostingService {
       publishedAt: posting.publishedAt
         ? posting.publishedAt.toISOString()
         : null,
+      ageMin: posting.ageMin ?? null,
+      ageMax: posting.ageMax ?? null,
+      genders: posting.genders ?? null,
+      industry: posting.industry ?? null,
+      images: posting.images ?? null,
+      customQuestions: posting.customQuestions ?? null,
+      interviewSchedule: posting.interviewSchedule ?? null,
     };
   }
 }
@@ -645,6 +767,38 @@ function applyViewFilter(
       active: [JobPostingStatus.PUBLISHED, JobPostingStatus.PAUSED],
     });
   }
+}
+
+/** Builds the owner card meta from a store row (avatar/address are nullable). */
+function storeMetaOf(store: Store): StoreMeta {
+  return {
+    name: store.name,
+    avatarUrl: store.avatarUrl ?? null,
+    addressLine: store.addressLine ?? null,
+  };
+}
+
+/**
+ * An array field to its stored jsonb shape: a fresh copy when non-empty, else
+ * null. An empty array ("Không yêu cầu" / no questions / no images) is stored
+ * as null so the three "unset" encodings (undefined, [], null) collapse to one.
+ */
+function normalizeStringArray(value: string[] | null | undefined): string[] | null {
+  return Array.isArray(value) && value.length ? [...value] : null;
+}
+
+/** Strips the interview DTO wrapper to the stored jsonb shape, or null. */
+function normalizeInterview(
+  schedule: InterviewScheduleDto | null | undefined,
+): JobInterviewSchedule | null {
+  if (!schedule) return null;
+  const normalized: JobInterviewSchedule = {
+    date: schedule.date,
+    time: schedule.time,
+    durationMinutes: schedule.durationMinutes,
+  };
+  if (schedule.note) normalized.note = schedule.note;
+  return normalized;
 }
 
 /** Strips the DTO class wrapper to the stored jsonb shape. */

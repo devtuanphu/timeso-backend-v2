@@ -158,4 +158,14 @@ export class JobApplication extends BaseEntity {
    */
   @Column({ name: 'posting_title', type: 'varchar', length: 200, nullable: true })
   postingTitle: string | null;
+
+  /**
+   * Answers to the posting's `custom_questions`, snapshotted at apply time.
+   * Each entry pairs the question text (copied from the posting by index, so it
+   * survives the owner later editing the questions) with the applicant's answer.
+   * Null for store-level applications, postings without questions, and older
+   * staff builds. Cleared alongside the other contact fields on redaction.
+   */
+  @Column({ type: 'jsonb', nullable: true })
+  answers: { question: string; answer: string }[] | null;
 }

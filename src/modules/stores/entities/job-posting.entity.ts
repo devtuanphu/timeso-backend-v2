@@ -29,6 +29,22 @@ export interface JobPostingWorkSchedule {
   shifts: JobPostingWorkShift[];
 }
 
+/** Allowed interview durations (minutes). DTO validates against this list. */
+export const INTERVIEW_DURATIONS = [15, 30, 45, 60, 90, 120] as const;
+
+/**
+ * The posting's optional interview schedule (D1). Stored as a jsonb snapshot in
+ * Vietnam local time — NEVER a timestamptz — because it is display-only: shown
+ * to the applicant on the posting detail and prefilled when the owner schedules
+ * an interview. `date` is 'YYYY-MM-DD', `time` is 'HH:mm', both VN wall-clock.
+ */
+export interface JobInterviewSchedule {
+  date: string;
+  time: string;
+  durationMinutes: number;
+  note?: string;
+}
+
 /** bigint comes back from pg as a string; the salary bounds fit in a number. */
 const bigintToNumber = {
   to: (value: number | null | undefined) => value ?? null,
@@ -127,6 +143,39 @@ export class JobPosting extends BaseEntity {
 
   @Column({ name: 'min_experience', type: 'smallint', nullable: true })
   minExperience: number | null;
+
+  // ─── Tuyển dụng v2 (all nullable; legacy rows and older apps omit them) ─────
+
+  /**
+   * Age window the posting advertises. Display-only (never blocks applying).
+   * Both NULL ("Không yêu cầu") or both set (15..70, min <= max) — the pairing
+   * is held by `chk_job_postings_age` in the migration and `assertAgePair`.
+   */
+  @Column({ name: 'age_min', type: 'smallint', nullable: true })
+  ageMin: number | null;
+
+  @Column({ name: 'age_max', type: 'smallint', nullable: true })
+  ageMax: number | null;
+
+  /** Subset of GENDER_VALUES ('Nam'/'Nữ'/'Khác'). null/[] = no requirement. */
+  @Column({ type: 'jsonb', nullable: true })
+  genders: string[] | null;
+
+  /** One of JOB_INDUSTRIES (a stored label snapshot, not an FK). */
+  @Column({ type: 'varchar', length: 40, nullable: true })
+  industry: string | null;
+
+  /** Relative `/uploads/<uuid>.<ext>` paths (<=5). Never an external URL. */
+  @Column({ type: 'jsonb', nullable: true })
+  images: string[] | null;
+
+  /** Owner-authored screening questions (<=5). Snapshot; answers index into it. */
+  @Column({ name: 'custom_questions', type: 'jsonb', nullable: true })
+  customQuestions: string[] | null;
+
+  /** Optional interview schedule (D1), VN wall-clock snapshot. */
+  @Column({ name: 'interview_schedule', type: 'jsonb', nullable: true })
+  interviewSchedule: JobInterviewSchedule | null;
 
   /**
    * Lifecycle status. Stored as varchar + CHECK (migration), NOT a pg enum:

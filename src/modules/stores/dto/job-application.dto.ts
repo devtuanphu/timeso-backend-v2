@@ -1,5 +1,7 @@
 import { Transform, Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  IsArray,
   IsEmail,
   IsEnum,
   IsIn,
@@ -155,6 +157,37 @@ export class CreateJobApplicationDto {
   @IsOptional()
   @IsUUID()
   postingId?: string;
+
+  /**
+   * Answers to the posting's custom questions, by index (D5). Optional so older
+   * staff builds and store-level applications keep working. A multipart form
+   * sends this as a JSON string, so a string is parsed to an array; a parse
+   * failure leaves the raw string, which @IsArray then rejects (never a 500).
+   * The server re-derives the question text from the posting — the client only
+   * sends answers — so a tampered question string here is ignored.
+   */
+  @Transform(({ value }: { value: unknown }) => {
+    let parsed: unknown = value;
+    if (typeof parsed === 'string') {
+      try {
+        const json: unknown = JSON.parse(parsed);
+        if (Array.isArray(json)) parsed = json;
+      } catch {
+        // Leave the raw string for @IsArray to reject.
+      }
+    }
+    return Array.isArray(parsed)
+      ? parsed.map((item) =>
+          typeof item === 'string' ? sanitizeMultiLine(item, 1000) : item,
+        )
+      : parsed;
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(5)
+  @IsString({ each: true })
+  @MaxLength(1000, { each: true })
+  answers?: string[];
 }
 
 /**
@@ -245,6 +278,12 @@ export interface JobApplicationItemDto {
    */
   postingId: string | null;
   postingTitle: string | null;
+  /**
+   * Answers to the posting's custom questions, snapshotted at apply time.
+   * Null for a store-level application, a posting without questions, an older
+   * staff build, or once the retention job has redacted the contact fields.
+   */
+  answers: { question: string; answer: string }[] | null;
   /** Null when not given or once redacted. */
   address: string | null;
   /**

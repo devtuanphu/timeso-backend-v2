@@ -8,12 +8,24 @@ import {
   Patch,
   Post,
   Query,
+  UploadedFiles,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { FilesInterceptor } from '@nestjs/platform-express';
+import {
+  ApiBearerAuth,
+  ApiConsumes,
+  ApiOperation,
+  ApiTags,
+} from '@nestjs/swagger';
 
 import { GetUser } from '../auth/decorators/get-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import {
+  JOB_POSTING_IMAGE_MAX_FILES,
+  jobPostingImageMulterConfig,
+} from '../../common/utils/multer-config';
 import { StoreOwnerOnly } from './guards/store-owner-only.decorator';
 import { StoreOwnerOnlyGuard } from './guards/store-owner-only.guard';
 import { JobPostingService } from './job-posting.service';
@@ -58,6 +70,21 @@ export class JobPostingController {
     @GetUser() user: any,
   ) {
     return this.jobPostingService.create(storeId, user?.userId, body);
+  }
+
+  @StoreOwnerOnly()
+  @Post(':storeId/job-postings/images')
+  @UseInterceptors(
+    FilesInterceptor('files', JOB_POSTING_IMAGE_MAX_FILES, jobPostingImageMulterConfig),
+  )
+  @ApiConsumes('multipart/form-data')
+  @ApiOperation({ summary: 'Tải ảnh tin tuyển dụng (chủ cửa hàng)' })
+  async uploadImages(
+    @Param('storeId', new ParseUUIDPipe()) storeId: string,
+    @UploadedFiles() files: Express.Multer.File[],
+    @GetUser() user: any,
+  ) {
+    return this.jobPostingService.uploadImages(storeId, user?.userId, files);
   }
 
   @Get('job-postings/mine')

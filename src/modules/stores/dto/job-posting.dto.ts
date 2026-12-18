@@ -1,6 +1,7 @@
 import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
+  ArrayUnique,
   IsArray,
   IsBoolean,
   IsIn,
@@ -18,7 +19,10 @@ import {
 import { OmitType, PartialType } from '@nestjs/swagger';
 
 import { sanitizeMultiLine, sanitizeSingleLine } from '../job-application.text';
+import { GENDER_VALUES } from './job-application.dto';
 import {
+  INTERVIEW_DURATIONS,
+  JobInterviewSchedule,
   JobPostingStatus,
   JobPostingWorkSchedule,
 } from '../entities/job-posting.entity';
@@ -43,6 +47,31 @@ export const EDUCATION_LEVELS = [
 ] as const;
 
 export const JOB_TYPES = ['Full-time', 'Part-time'] as const;
+
+/**
+ * Industry allowlist (D2). The exact 10 Vietnamese labels the owner app's
+ * CreateStoreScreen offers — hand-copied (no shared folder); mobile writers must
+ * keep these byte-identical. Stored as the label string, not an id.
+ */
+export const JOB_INDUSTRIES = [
+  'F&B (ăn & uống)',
+  'Bán lẻ',
+  'Thời trang',
+  'Dịch vụ',
+  'Công nghệ',
+  'Giáo dục',
+  'Y tế',
+  'Du lịch',
+  'Bất động sản',
+  'Tài chính',
+] as const;
+
+/**
+ * The only shape a posting image path may take: a relative path under the
+ * public `/uploads` mount with a uuid filename. An external URL is refused, so
+ * a posting cannot be made to reference or exfiltrate an arbitrary address.
+ */
+export const JOB_POSTING_IMAGE_PATH = /^\/uploads\/[0-9a-f-]{36}\.(jpg|jpeg|png)$/;
 
 /** Short VN weekday tokens, matching DAY_SHORT_VI in shift-aggregation.service. */
 export const WORK_DAYS = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN'] as const;
@@ -107,10 +136,33 @@ export class WorkScheduleDto {
   shifts: WorkShiftItemDto[];
 }
 
+/** Optional interview schedule attached to a posting (D1). VN wall-clock. */
+export class InterviewScheduleDto {
+  @Transform(toIsoDate)
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'Ngày phỏng vấn không hợp lệ' })
+  date: string;
+
+  @IsString()
+  @Matches(HHMM, { message: 'Thời gian phỏng vấn không hợp lệ' })
+  time: string;
+
+  @Type(() => Number)
+  @IsIn(INTERVIEW_DURATIONS, { message: 'Thời lượng phỏng vấn không hợp lệ' })
+  durationMinutes: number;
+
+  @Transform(multiLine(500))
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  note?: string;
+}
+
 /**
  * Create a posting. Cross-field rules (salaryMax >= salaryMin, endDate >=
- * startDate, publishing an expired posting) are enforced in the service, which
- * raises JOB_POSTING_INVALID_RANGE / JOB_POSTING_EXPIRED.
+ * startDate, publishing an expired posting, and the Tuyển dụng v2 age pairing /
+ * past-interview checks) are enforced in the service, which raises
+ * JOB_POSTING_INVALID_RANGE / JOB_POSTING_EXPIRED / JOB_POSTING_INVALID_AGE /
+ * JOB_POSTING_INTERVIEW_PAST.
  */
 export class CreateJobPostingDto {
   @Transform(singleLine(200))
@@ -175,6 +227,87 @@ export class CreateJobPostingDto {
   @Min(0)
   @Max(80)
   minExperience?: number;
+
+  // ─── Tuyển dụng v2 (additive; all optional at the transport layer) ─────────
+
+  /**
+   * Age window. Optional at the server (older rows/apps omit it; the client
+   * requires it for a new posting). When present each bound is 15..70; the
+   * pairing (both or neither, min <= max) is enforced in the service. null on
+   * an edit clears the field, so @IsOptional (which skips null) is deliberate.
+   */
+  @Type(() => Number)
+  @IsOptional()
+  @IsInt()
+  @Min(15)
+  @Max(70)
+  ageMin?: number | null;
+
+  @Type(() => Number)
+  @IsOptional()
+  @IsInt()
+  @Min(15)
+  @Max(70)
+  ageMax?: number | null;
+
+  /** Subset of GENDER_VALUES; null/[] = no requirement. Display-only. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(3)
+  @ArrayUnique()
+  @IsIn(GENDER_VALUES, { each: true, message: 'Giới tính không hợp lệ' })
+  genders?: string[] | null;
+
+  /**
+   * Industry (D2). Optional at the transport layer, like the age window, so an
+   * owner build released before this field can still create postings during
+   * rollout; the new client requires it on its form. Validated only when sent.
+   */
+  @IsOptional()
+  @IsIn(JOB_INDUSTRIES, { message: 'Ngành nghề không hợp lệ' })
+  industry?: string | null;
+
+  /**
+   * Image paths. Only the relative `/uploads/<uuid>.<ext>` shape produced by
+   * the upload endpoint is accepted — an external URL is refused per-item.
+   */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(5)
+  @IsString({ each: true })
+  @Matches(JOB_POSTING_IMAGE_PATH, {
+    each: true,
+    message: 'Đường dẫn ảnh không hợp lệ',
+  })
+  images?: string[] | null;
+
+  /**
+   * Screening questions. Sanitised with no truncation so an over-long question
+   * is REFUSED by @MaxLength rather than silently cut (mirrors the address
+   * field). The array guard keeps a null (clear) from throwing in the map.
+   */
+  @Transform(({ value }: { value: unknown }) =>
+    Array.isArray(value)
+      ? value.map((item) =>
+          typeof item === 'string'
+            ? sanitizeSingleLine(item, Number.MAX_SAFE_INTEGER)
+            : item,
+        )
+      : value,
+  )
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(5)
+  @IsString({ each: true })
+  @MinLength(1, { each: true })
+  @MaxLength(200, { each: true })
+  customQuestions?: string[] | null;
+
+  /** Optional interview schedule (D1). null on an edit clears it. */
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => InterviewScheduleDto)
+  interviewSchedule?: InterviewScheduleDto | null;
 
   /**
    * The state to create in. Only DRAFT (Lưu nháp) or PUBLISHED (Đăng tin) can be
@@ -248,6 +381,9 @@ export interface OwnerJobPostingDto {
   id: string;
   storeId: string;
   storeName: string;
+  /** D6: store avatar + address for the owner card header. Null when unset. */
+  storeAvatarUrl: string | null;
+  storeAddress: string | null;
   createdById: string;
   title: string;
   positionId: string;
@@ -267,6 +403,14 @@ export interface OwnerJobPostingDto {
   minExperience: number | null;
   status: JobPostingStatus;
   publishedAt: string | null;
+  // Tuyển dụng v2 (null when unset / legacy row).
+  ageMin: number | null;
+  ageMax: number | null;
+  genders: string[] | null;
+  industry: string | null;
+  images: string[] | null;
+  customQuestions: string[] | null;
+  interviewSchedule: JobInterviewSchedule | null;
   /** PUBLISHED && end_date < todayVN. Owner badge "Hết hạn". */
   isExpired: boolean;
   /** Applications on this posting with status PENDING or ACCEPTED. */
@@ -297,6 +441,14 @@ export interface StaffJobPostingDto {
   minEducation: string | null;
   minExperience: number | null;
   publishedAt: string | null;
+  // Tuyển dụng v2 — display-only fields shown on the staff posting detail.
+  ageMin: number | null;
+  ageMax: number | null;
+  genders: string[] | null;
+  industry: string | null;
+  images: string[] | null;
+  customQuestions: string[] | null;
+  interviewSchedule: JobInterviewSchedule | null;
 }
 
 /** Paginated page, matching the job-application list shape. */

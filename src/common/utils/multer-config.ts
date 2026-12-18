@@ -166,6 +166,43 @@ export const feedbackMulterConfig = {
   },
 };
 
+/**
+ * Ảnh tin tuyển dụng (D3). Owner-only upload; ảnh được lưu công khai trong
+ * `./uploads` (phục vụ ở `/uploads`, không auth, giống feedback) nên app staff/
+ * owner render bằng URL thường. Nghiêm ngặt: chỉ JPEG/PNG (kiểm cả mimetype và
+ * đuôi tệp), ≤5MB/tệp, ≤5 tệp, trả 400 (BadRequestException) thay vì lỗi 500 của
+ * multer. Tên tệp là uuid ngẫu nhiên nên không thể đụng độ hay vượt thư mục.
+ */
+const JOB_POSTING_IMAGE_ALLOWED_MIME = ['image/jpeg', 'image/png'];
+const JOB_POSTING_IMAGE_ALLOWED_EXT = /\.(jpe?g|png)$/i;
+export const JOB_POSTING_IMAGE_MAX_FILES = 5;
+export const JOB_POSTING_IMAGE_MAX_FILE_SIZE = 5 * 1024 * 1024;
+
+export const jobPostingImageMulterConfig = {
+  storage: diskStorage({
+    destination: './uploads',
+    filename: (req, file, callback) => {
+      callback(null, `${uuidv4()}${extname(file.originalname).toLowerCase()}`);
+    },
+  }),
+  limits: {
+    fileSize: JOB_POSTING_IMAGE_MAX_FILE_SIZE,
+    files: JOB_POSTING_IMAGE_MAX_FILES,
+    parts: 10,
+  },
+  fileFilter: (req, file, callback) => {
+    const mimeOk = JOB_POSTING_IMAGE_ALLOWED_MIME.includes(file.mimetype);
+    const extOk = JOB_POSTING_IMAGE_ALLOWED_EXT.test(file.originalname);
+    if (!mimeOk || !extOk) {
+      return callback(
+        new BadRequestException('Chỉ tải được ảnh JPEG hoặc PNG'),
+        false,
+      );
+    }
+    callback(null, true);
+  },
+};
+
 export const attendanceMulterConfig = {
   storage: memoryStorage(),
   limits: {
