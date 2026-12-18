@@ -217,7 +217,7 @@ export interface HomeAlertUnderstaffed {
   endTime: string;
   /** Số nhân viên còn thiếu của ca gần nhất. */
   missingCount: number;
-  /** Tổng số ca thiếu trong 24h tới. */
+  /** Tổng số ca thiếu trong 7 ngày tới (trước: 24h). */
   totalUnderstaffedSlots: number;
 }
 
@@ -235,11 +235,34 @@ export interface HomeAlertSalary {
   salaryFund: number;
 }
 
+/** Quỹ lương đã dùng ≥ 90% (additive — `salary` cũ chỉ bật khi vượt quỹ). */
+export interface HomeAlertSalaryUsage {
+  /** Dự chi / quỹ × 100, làm tròn. */
+  usedPct: number;
+  /** true khi dự chi ≥ quỹ (đạt/vượt 100%). */
+  overBudget: boolean;
+  /** max(0, usedPct − 100). */
+  overPct: number;
+  estimatedPayment: number;
+  salaryFund: number;
+}
+
 export interface HomeAlertsResponse {
+  /**
+   * Số cảnh báo khác null trong understaffed/performance/salary. GIỮ nghĩa cũ
+   * cho owner app ≤ 18.0.46 (nó ẩn thẻ khi count = 0 và chỉ vẽ 3 cột này).
+   */
   count: number;
   understaffed: HomeAlertUnderstaffed | null;
   performance: HomeAlertPerformance | null;
+  /** Chỉ khi dự chi > quỹ (nghĩa cũ, overPct luôn > 0). */
   salary: HomeAlertSalary | null;
+  /** Bật từ 90% quỹ. App mới dùng trường này thay `salary`. */
+  salaryUsage: HomeAlertSalaryUsage | null;
+  /** Số yêu cầu chờ duyệt — cùng định nghĩa `pending` của approvals/stats. */
+  pendingApprovals: number;
+  /** understaffed + performance + salaryUsage (khác null) + pendingApprovals. */
+  totalCount: number;
 }
 
 export interface ShiftSummaryResponse {
@@ -254,6 +277,16 @@ export interface ShiftSummaryResponse {
   hoursChange: number;
   totalShifts: number;
   totalLeaveEmployees: number;
+  /**
+   * Số liệu kỳ liền trước cùng độ dài (additive) — Home chủ vẽ hàng ▲/▼
+   * chênh lệch tuyệt đối (Figma 837:2: "▲ 5 nv", "▲ 1 ca", "▲ 3h", "▲ 250k").
+   */
+  previous: {
+    totalEmployees: number;
+    totalShifts: number;
+    totalHours: number;
+    totalSalary: number;
+  };
 }
 
 export interface MonthSummaryResponse {
@@ -827,6 +860,12 @@ export class ShiftAggregationService {
       hoursChange,
       totalShifts: current.totalShifts,
       totalLeaveEmployees: current.totalLeaveEmployees,
+      previous: {
+        totalEmployees: prev.totalEmployees,
+        totalShifts: prev.totalShifts,
+        totalHours: Math.round(prev.totalHours * 10) / 10,
+        totalSalary: prev.totalSalary,
+      },
     };
   }
 
@@ -947,20 +986,110 @@ export class ShiftAggregationService {
     await this.assertOwnerStoreAccess(storeId, params.ownerAccountId);
     const now = params.now ?? new Date();
 
-    const [understaffed, performance, salary] = await Promise.all([
-      this.computeUnderstaffedAlert(storeId, params.ownerAccountId, now),
-      this.computePerformanceAlert(storeId, params.ownerAccountId, now),
-      this.computeSalaryAlert(storeId, now),
-    ]);
+    const [understaffed, performance, salaryUsage, pendingApprovals] =
+      await Promise.all([
+        this.computeUnderstaffedAlert(storeId, params.ownerAccountId, now),
+        this.computePerformanceAlert(storeId, params.ownerAccountId, now),
+        this.computeSalaryUsageAlert(storeId, now),
+        this.countPendingApprovals(storeId),
+      ]);
+
+    // `salary` giữ nghĩa cũ (chỉ khi vượt quỹ) để app cũ không hiện "vượt -5%".
+    const salary: HomeAlertSalary | null =
+      salaryUsage && salaryUsage.estimatedPayment > salaryUsage.salaryFund
+        ? {
+            overPct: Math.round(
+              ((salaryUsage.estimatedPayment - salaryUsage.salaryFund) /
+                salaryUsage.salaryFund) *
+                100,
+            ),
+            estimatedPayment: salaryUsage.estimatedPayment,
+            salaryFund: salaryUsage.salaryFund,
+          }
+        : null;
 
     const count = [understaffed, performance, salary].filter(
       (a) => a !== null,
     ).length;
-    return { count, understaffed, performance, salary };
+    const totalCount =
+      [understaffed, performance, salaryUsage].filter((a) => a !== null)
+        .length + pendingApprovals;
+    return {
+      count,
+      understaffed,
+      performance,
+      salary,
+      salaryUsage,
+      pendingApprovals,
+      totalCount,
+    };
+  }
+
+  /** Ngưỡng cảnh báo quỹ lương (% quỹ đã dùng). */
+  private static readonly SALARY_USAGE_ALERT_PCT = 90;
+  /** Cửa sổ xét ca thiếu người. */
+  private static readonly UNDERSTAFFED_HORIZON_DAYS = 7;
+
+  /**
+   * Số yêu cầu đang chờ chủ duyệt — PHẢI cùng định nghĩa `pending` của
+   * StoresService.getApprovalStats (requests.part.ts): đăng ký ca thuộc chu kỳ
+   * ACTIVE/EXPIRED, đổi ca, nghỉ phép, bổ sung công/tăng ca, ca tuỳ chỉnh.
+   * Không inject StoresService (tránh vòng phụ thuộc) nên lặp lại truy vấn đếm.
+   * Mỗi nguồn best-effort: lỗi một nguồn đếm 0, không làm hỏng home-alerts.
+   */
+  private async countPendingApprovals(storeId: string): Promise<number> {
+    const safe = async (fn: () => Promise<number>): Promise<number> => {
+      try {
+        return Number(await fn()) || 0;
+      } catch {
+        return 0;
+      }
+    };
+    const counts = await Promise.all([
+      safe(() =>
+        this.shiftAssignmentRepo.count({
+          where: {
+            status: ShiftAssignmentStatus.PENDING,
+            shiftSlot: {
+              cycle: {
+                status: In([WorkCycleStatus.ACTIVE, WorkCycleStatus.EXPIRED]),
+              },
+              workShift: { storeId },
+            },
+          },
+        }),
+      ),
+      safe(() =>
+        this.shiftChangeRequestRepo.count({
+          where: { storeId, status: ShiftChangeRequestStatus.PENDING },
+        }),
+      ),
+      safe(() =>
+        this.leaveRequestRepo.count({
+          where: { storeId, status: LeaveRequestStatus.PENDING },
+        }),
+      ),
+      safe(async () =>
+        this.bonusWorkRequestRepo
+          ? this.bonusWorkRequestRepo.count({
+              where: { storeId, status: BonusWorkRequestStatus.PENDING },
+            })
+          : 0,
+      ),
+      safe(async () => {
+        const rows: Array<{ pending: number }> = await this.storeRepo.query(
+          `SELECT COUNT(*)::int AS pending FROM custom_shift_requests
+           WHERE store_id = $1 AND status = 'PENDING'`,
+          [storeId],
+        );
+        return Number(rows?.[0]?.pending || 0);
+      }),
+    ]);
+    return counts.reduce((sum, n) => sum + n, 0);
   }
 
   /**
-   * Nearest shift slot, within the next 24h and not yet ended (VN,
+   * Nearest shift slot, within the next 7 days and not yet ended (VN,
    * cross-midnight aware), that is still understaffed (assigned < required).
    */
   private async computeUnderstaffedAlert(
@@ -971,15 +1100,17 @@ export class ShiftAggregationService {
     // Start one VN day earlier so a cross-midnight shift that began yesterday
     // and has not ended yet (e.g. 22:00→05:00) is still considered.
     const fromVn = vnDateString(new Date(now.getTime() - 24 * 60 * 60 * 1000));
-    const tomorrowVn = vnDateString(new Date(now.getTime() + 24 * 60 * 60 * 1000));
+    const horizon =
+      now.getTime() +
+      ShiftAggregationService.UNDERSTAFFED_HORIZON_DAYS * 24 * 60 * 60 * 1000;
+    const toVn = vnDateString(new Date(horizon));
     const { data } = await this.getShiftSlots({
       storeId,
       ownerAccountId,
       from: fromVn,
-      to: tomorrowVn,
-      limit: 200,
+      to: toVn,
+      limit: 500,
     });
-    const horizon = now.getTime() + 24 * 60 * 60 * 1000;
     const candidates = data
       .map((slot) => {
         const { start, end } = resolveShiftBoundaries(
@@ -995,7 +1126,7 @@ export class ShiftAggregationService {
           c.end !== null &&
           // not yet ended
           c.end.getTime() > now.getTime() &&
-          // starts within the next 24h (ongoing slots have start <= now)
+          // starts within the horizon (ongoing slots have start <= now)
           c.start.getTime() <= horizon &&
           // still short-staffed
           (c.slot.insufficientCount ?? 0) > 0,
@@ -1068,10 +1199,10 @@ export class ShiftAggregationService {
    * Estimated payroll vs salary fund for the current VN month — the same
    * per-store numbers HomeSalaryCostCard shows. No alert if the fund is unset.
    */
-  private async computeSalaryAlert(
+  private async computeSalaryUsageAlert(
     storeId: string,
     now: Date,
-  ): Promise<HomeAlertSalary | null> {
+  ): Promise<HomeAlertSalaryUsage | null> {
     if (!this.monthlyPayrollRepo) return null;
     const monthMarker = toMonthMarker(vnMonthOf(now));
     const payroll = await this.monthlyPayrollRepo.findOne({
@@ -1080,9 +1211,19 @@ export class ShiftAggregationService {
     if (!payroll) return null;
     const estimatedPayment = Number(payroll.estimatedPayment || 0);
     const salaryFund = Number(payroll.salaryFund || 0);
-    if (salaryFund <= 0 || estimatedPayment <= salaryFund) return null;
-    const overPct = Math.round(((estimatedPayment - salaryFund) / salaryFund) * 100);
-    return { overPct, estimatedPayment, salaryFund };
+    if (salaryFund <= 0) return null;
+    const ratioPct = (estimatedPayment / salaryFund) * 100;
+    // So ngưỡng trên tỉ lệ thật (không làm tròn) để 89.6% không bật cảnh báo.
+    if (ratioPct < ShiftAggregationService.SALARY_USAGE_ALERT_PCT) return null;
+    const usedPct = Math.round(ratioPct);
+    const overBudget = estimatedPayment >= salaryFund;
+    return {
+      usedPct,
+      overBudget,
+      overPct: Math.max(0, usedPct - 100),
+      estimatedPayment,
+      salaryFund,
+    };
   }
 
   /** Monday ('YYYY-MM-DD') of the ISO week containing the given VN date. */
