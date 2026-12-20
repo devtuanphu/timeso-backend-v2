@@ -59,7 +59,9 @@ const bigintToNumber = {
  * the job-application `applied_position_id` keeps: a role renamed, moved between
  * departments, or hard-deleted must not retroactively rewrite a posting. Expiry
  * is NOT stored — it is derived read-time from `end_date` against the Vietnam
- * calendar day, so a posting cannot drift expired/open with the host clock.
+ * calendar day, so a posting cannot drift expired/open with the host clock. A
+ * NULL `end_date` means "Đến khi tắt": the posting has no closing date and never
+ * expires by date (only the owner closing/pausing it ends it).
  */
 @Entity('store_job_postings')
 // Owner list: per-store by status, live rows only.
@@ -129,8 +131,9 @@ export class JobPosting extends BaseEntity {
   @Column({ name: 'start_date', type: 'date' })
   startDate: string;
 
-  @Column({ name: 'end_date', type: 'date' })
-  endDate: string;
+  /** NULL = "Đến khi tắt" (no closing date; never expires by date). */
+  @Column({ name: 'end_date', type: 'date', nullable: true })
+  endDate: string | null;
 
   @Column({ name: 'work_schedule', type: 'jsonb', nullable: true })
   workSchedule: JobPostingWorkSchedule | null;

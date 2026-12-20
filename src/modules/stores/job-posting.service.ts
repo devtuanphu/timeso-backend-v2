@@ -130,7 +130,10 @@ export class JobPostingService {
   ): Promise<OwnerJobPostingDto> {
     const store = await this.assertStoreOwner(storeId, ownerAccountId);
 
-    this.assertRanges(dto.salaryMin, dto.salaryMax, dto.startDate, dto.endDate);
+    // null = "Đến khi tắt" (no closing date); undefined (older client omitting
+    // it) collapses to null here too.
+    const endDate = dto.endDate ?? null;
+    this.assertRanges(dto.salaryMin, dto.salaryMax, dto.startDate, endDate);
     const { positionName, departmentId, departmentName } =
       await this.resolvePosition(storeId, dto.positionId);
 
@@ -155,7 +158,7 @@ export class JobPostingService {
 
     const status = dto.status ?? JobPostingStatus.DRAFT;
     if (status === JobPostingStatus.PUBLISHED) {
-      this.assertNotExpired(dto.endDate);
+      this.assertNotExpired(endDate);
       this.assertInterviewNotPast(interviewSchedule);
     }
 
@@ -174,7 +177,8 @@ export class JobPostingService {
         salaryMin: dto.salaryMin,
         salaryMax: dto.salaryMax,
         startDate: dto.startDate,
-        endDate: dto.endDate,
+        // null = "Đến khi tắt" (no closing date).
+        endDate: dto.endDate ?? null,
         workSchedule: normalizeSchedule(dto.workSchedule),
         description: dto.description,
         minEducation: dto.minEducation ?? null,
@@ -236,7 +240,10 @@ export class JobPostingService {
     const salaryMin = dto.salaryMin ?? posting.salaryMin;
     const salaryMax = dto.salaryMax ?? posting.salaryMax;
     const startDate = dto.startDate ?? posting.startDate;
-    const endDate = dto.endDate ?? posting.endDate;
+    // undefined = keep the stored date; null = clear it ("Đến khi tắt"); a
+    // string sets it. `?? posting.endDate` is wrong here: it would treat an
+    // explicit null (owner turning on "Đến khi tắt") as "keep".
+    const endDate = dto.endDate === undefined ? posting.endDate : dto.endDate;
     this.assertRanges(salaryMin, salaryMax, startDate, endDate);
 
     posting.salaryMin = salaryMin;
@@ -461,7 +468,9 @@ export class JobPostingService {
       .where('p.store_id = :storeId', { storeId })
       .andWhere('p.status = :status', { status: JobPostingStatus.PUBLISHED })
       .andWhere('p.deleted_at IS NULL')
-      .andWhere('p.end_date >= :today', { today })
+      // null end date ("Đến khi tắt") is always open; a dated posting is open
+      // until its closing day (VN).
+      .andWhere('(p.end_date IS NULL OR p.end_date >= :today)', { today })
       .orderBy('p.published_at', 'DESC')
       .addOrderBy('p.id', 'DESC')
       .offset((query.page - 1) * query.limit)
@@ -488,7 +497,9 @@ export class JobPostingService {
         status: JobPostingStatus.PUBLISHED,
       },
     });
-    if (!posting || posting.endDate < vnDateString()) {
+    // null end date ("Đến khi tắt") never expires; only a dated posting past its
+    // closing day is treated as closed.
+    if (!posting || (posting.endDate !== null && posting.endDate < vnDateString())) {
       throw new NotFoundException({
         code: 'JOB_POSTING_NOT_FOUND',
         message: 'Tin tuyển dụng không tồn tại hoặc đã đóng.',
@@ -564,9 +575,11 @@ export class JobPostingService {
     salaryMin: number,
     salaryMax: number,
     startDate: string,
-    endDate: string,
+    endDate: string | null,
   ): void {
-    if (salaryMax < salaryMin || endDate < startDate) {
+    // endDate null ("Đến khi tắt") has no closing day, so the end>=start check
+    // is skipped; only the salary pair is checked in that case.
+    if (salaryMax < salaryMin || (endDate !== null && endDate < startDate)) {
       throw new BadRequestException({
         code: 'JOB_POSTING_INVALID_RANGE',
         message:
@@ -575,8 +588,10 @@ export class JobPostingService {
     }
   }
 
-  private assertNotExpired(endDate: string): void {
-    if (endDate < vnDateString()) {
+  private assertNotExpired(endDate: string | null): void {
+    // null = "Đến khi tắt": never expires by date, so publishing is always
+    // allowed. Explicit guard, not a reliance on null<string coercion.
+    if (endDate !== null && endDate < vnDateString()) {
       throw new BadRequestException({
         code: 'JOB_POSTING_EXPIRED',
         message: 'Tin tuyển dụng đã hết hạn, không thể đăng.',
@@ -669,8 +684,10 @@ export class JobPostingService {
   }
 
   private isExpired(posting: JobPosting): boolean {
+    // null end date ("Đến khi tắt") never expires by date.
     return (
       posting.status === JobPostingStatus.PUBLISHED &&
+      posting.endDate !== null &&
       posting.endDate < vnDateString()
     );
   }

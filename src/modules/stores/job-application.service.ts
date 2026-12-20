@@ -389,7 +389,9 @@ export class JobApplicationService {
       // host clock.
       if (
         posting.status !== JobPostingStatus.PUBLISHED ||
-        posting.endDate < vnDateString()
+        // null end date ("Đến khi tắt") never expires; a dated posting closes
+        // after its closing day (VN).
+        (posting.endDate !== null && posting.endDate < vnDateString())
       ) {
         throw new BadRequestException({
           code: 'JOB_POSTING_NOT_OPEN',

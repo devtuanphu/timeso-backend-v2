@@ -858,7 +858,10 @@ export class StoresService {
         .where('p.store_id IN (:...storeIds)', { storeIds })
         .andWhere('p.status = :status', { status: JobPostingStatus.PUBLISHED })
         .andWhere('p.deleted_at IS NULL')
-        .andWhere('p.end_date >= :today', { today: vnDateString() })
+        // null end date ("Đến khi tắt") is always open.
+        .andWhere('(p.end_date IS NULL OR p.end_date >= :today)', {
+          today: vnDateString(),
+        })
         .groupBy('p.store_id')
         .getRawMany<{ storeId: string; count: string }>();
       for (const row of rows) {

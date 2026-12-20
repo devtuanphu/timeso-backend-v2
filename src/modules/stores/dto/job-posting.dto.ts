@@ -202,9 +202,17 @@ export class CreateJobPostingDto {
   @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'Ngày bắt đầu không hợp lệ' })
   startDate: string;
 
+  /**
+   * Closing date, or NULL = "Đến khi tắt" (no closing date). Optional at the
+   * transport layer: an older client always sends a date; the new one sends null
+   * for a no-end-date posting, and on an edit null clears a previously-set date.
+   * @IsOptional skips null/undefined, so the format check runs only when a date
+   * string is actually present.
+   */
   @Transform(toIsoDate)
+  @IsOptional()
   @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'Ngày kết thúc không hợp lệ' })
-  endDate: string;
+  endDate?: string | null;
 
   @IsOptional()
   @ValidateNested()
@@ -396,7 +404,8 @@ export interface OwnerJobPostingDto {
   salaryMin: number;
   salaryMax: number;
   startDate: string;
-  endDate: string;
+  /** NULL = "Đến khi tắt" (no closing date). */
+  endDate: string | null;
   workSchedule: JobPostingWorkSchedule | null;
   description: string;
   minEducation: string | null;
@@ -435,7 +444,8 @@ export interface StaffJobPostingDto {
   salaryMin: number;
   salaryMax: number;
   startDate: string;
-  endDate: string;
+  /** NULL = "Đến khi tắt" (no closing date). */
+  endDate: string | null;
   workSchedule: JobPostingWorkSchedule | null;
   description: string;
   minEducation: string | null;
