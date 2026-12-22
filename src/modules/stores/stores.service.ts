@@ -3103,6 +3103,7 @@ export class StoresService {
           'employeeType',
           'workType',
           'storeRole',
+          'department',
           'contracts',
           'workShift',
           'store',
