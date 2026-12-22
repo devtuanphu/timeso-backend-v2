@@ -18,15 +18,34 @@ export interface JobPostingWorkShift {
 }
 
 /**
+ * The kind of work schedule a posting advertises (Tuyển dụng v2 rework):
+ * - SPECIFIC: exact hours (carries exactly one shift with startTime != endTime);
+ * - FLEXIBLE: "Có thể làm bất cứ giờ nào, ngày nào" (no days, no shifts);
+ * - ROTATING: "Luân phiên ca làm giữa các ngày" (no days, no shifts);
+ * - FIXED:    a fixed shift described by label only (no days, no shifts).
+ * Optional: legacy rows and older apps omit it, so a schedule without `type`
+ * keeps rendering by its days/shifts exactly as before.
+ */
+export const WORK_SCHEDULE_TYPES = [
+  'SPECIFIC',
+  'FLEXIBLE',
+  'ROTATING',
+  'FIXED',
+] as const;
+export type WorkScheduleType = (typeof WORK_SCHEDULE_TYPES)[number];
+
+/**
  * The posting's declared work schedule, stored as a snapshot in jsonb. `days`
  * are short VN weekday tokens ('T2'..'CN'); `shifts` are owner-authored labels.
  * Not a foreign key to the store's real shift config — a posting advertises
  * intended hours, which must not change if the store later edits its shifts.
+ * `type` is optional (absent on legacy rows and older apps).
  */
 export interface JobPostingWorkSchedule {
   applySameTime: boolean;
   days: string[];
   shifts: JobPostingWorkShift[];
+  type?: WorkScheduleType;
 }
 
 /** Allowed interview durations (minutes). DTO validates against this list. */
@@ -121,11 +140,26 @@ export class JobPosting extends BaseEntity {
   @Column({ name: 'salary_method', type: 'varchar', length: 20 })
   salaryMethod: string;
 
-  @Column({ name: 'salary_min', type: 'bigint', transformer: bigintToNumber })
-  salaryMin: number;
+  /**
+   * Salary bounds (Tuyển dụng v2). BOTH nullable now: both NULL = "Thoả thuận",
+   * only min = "Từ X", only max = "Đến X". The NOT NULL constraint is dropped in
+   * migration_job_postings_salary_nullable.sql, which must run before deploy.
+   */
+  @Column({
+    name: 'salary_min',
+    type: 'bigint',
+    nullable: true,
+    transformer: bigintToNumber,
+  })
+  salaryMin: number | null;
 
-  @Column({ name: 'salary_max', type: 'bigint', transformer: bigintToNumber })
-  salaryMax: number;
+  @Column({
+    name: 'salary_max',
+    type: 'bigint',
+    nullable: true,
+    transformer: bigintToNumber,
+  })
+  salaryMax: number | null;
 
   /** `date` comes back from pg as 'YYYY-MM-DD'; typed as string to match. */
   @Column({ name: 'start_date', type: 'date' })
@@ -146,6 +180,14 @@ export class JobPosting extends BaseEntity {
 
   @Column({ name: 'min_experience', type: 'smallint', nullable: true })
   minExperience: number | null;
+
+  /**
+   * "Bằng cấp, chứng chỉ" — a single free-text line (<=500 chars), optional.
+   * Added in migration_job_postings_salary_nullable.sql; null/absent on legacy
+   * rows and older apps. Returned to both the owner and staff views.
+   */
+  @Column({ type: 'varchar', length: 500, nullable: true })
+  certificates: string | null;
 
   // ─── Tuyển dụng v2 (all nullable; legacy rows and older apps omit them) ─────
 

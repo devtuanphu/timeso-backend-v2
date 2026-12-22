@@ -133,7 +133,11 @@ export class JobPostingService {
     // null = "Đến khi tắt" (no closing date); undefined (older client omitting
     // it) collapses to null here too.
     const endDate = dto.endDate ?? null;
-    this.assertRanges(dto.salaryMin, dto.salaryMax, dto.startDate, endDate);
+    // Both salary bounds are optional now (both null = "Thoả thuận").
+    const salaryMin = dto.salaryMin ?? null;
+    const salaryMax = dto.salaryMax ?? null;
+    this.assertRanges(salaryMin, salaryMax, dto.startDate, endDate);
+    this.assertSchedule(dto.workSchedule);
     const { positionName, departmentId, departmentName } =
       await this.resolvePosition(storeId, dto.positionId);
 
@@ -174,8 +178,8 @@ export class JobPostingService {
         quantity: dto.quantity,
         jobType: dto.jobType,
         salaryMethod: dto.salaryMethod,
-        salaryMin: dto.salaryMin,
-        salaryMax: dto.salaryMax,
+        salaryMin,
+        salaryMax,
         startDate: dto.startDate,
         // null = "Đến khi tắt" (no closing date).
         endDate: dto.endDate ?? null,
@@ -183,6 +187,7 @@ export class JobPostingService {
         description: dto.description,
         minEducation: dto.minEducation ?? null,
         minExperience: dto.minExperience ?? null,
+        certificates: normalizeText(dto.certificates),
         ageMin,
         ageMax,
         genders: normalizeStringArray(dto.genders),
@@ -236,9 +241,13 @@ export class JobPostingService {
     }
 
     // Merge then re-validate: a partial edit must not leave an invalid pair
-    // (e.g. a new salaryMax below the untouched salaryMin).
-    const salaryMin = dto.salaryMin ?? posting.salaryMin;
-    const salaryMax = dto.salaryMax ?? posting.salaryMax;
+    // (e.g. a new salaryMax below the untouched salaryMin). Salary uses the
+    // undefined-vs-null rule like endDate (NOT `??`): undefined keeps the stored
+    // value, explicit null clears it ("Thoả thuận"). `??` would turn a cleared
+    // bound (null) into "keep", and `null < n` would coerce to 0 in the range
+    // check and wrongly reject a one-sided "Từ X".
+    const salaryMin = dto.salaryMin === undefined ? posting.salaryMin : dto.salaryMin;
+    const salaryMax = dto.salaryMax === undefined ? posting.salaryMax : dto.salaryMax;
     const startDate = dto.startDate ?? posting.startDate;
     // undefined = keep the stored date; null = clear it ("Đến khi tắt"); a
     // string sets it. `?? posting.endDate` is wrong here: it would treat an
@@ -261,7 +270,11 @@ export class JobPostingService {
     if (dto.minExperience !== undefined) {
       posting.minExperience = dto.minExperience ?? null;
     }
+    if (dto.certificates !== undefined) {
+      posting.certificates = normalizeText(dto.certificates);
+    }
     if (dto.workSchedule !== undefined) {
+      this.assertSchedule(dto.workSchedule);
       posting.workSchedule = normalizeSchedule(dto.workSchedule);
     }
     // Tuyển dụng v2: undefined = keep, null = clear, value = set.
@@ -572,18 +585,40 @@ export class JobPostingService {
   }
 
   private assertRanges(
-    salaryMin: number,
-    salaryMax: number,
+    salaryMin: number | null,
+    salaryMax: number | null,
     startDate: string,
     endDate: string | null,
   ): void {
+    // Salary: compare only when BOTH bounds are set — a one-sided "Từ X"/"Đến X"
+    // or "Thoả thuận" (both null) has no pair to order. `null < n` coerces null
+    // to 0 and would wrongly reject "Từ 35.000", so the null guard is essential.
+    const salaryInvalid =
+      salaryMin !== null && salaryMax !== null && salaryMax < salaryMin;
     // endDate null ("Đến khi tắt") has no closing day, so the end>=start check
-    // is skipped; only the salary pair is checked in that case.
-    if (salaryMax < salaryMin || (endDate !== null && endDate < startDate)) {
+    // is skipped in that case.
+    if (salaryInvalid || (endDate !== null && endDate < startDate)) {
       throw new BadRequestException({
         code: 'JOB_POSTING_INVALID_RANGE',
         message:
           'Khoảng lương hoặc khoảng thời gian tuyển dụng không hợp lệ.',
+      });
+    }
+  }
+
+  /**
+   * A 'SPECIFIC' schedule ("Giờ cụ thể") must carry exactly one shift whose
+   * start and end differ (an overnight start > end is allowed). The other kinds
+   * (FLEXIBLE/ROTATING/FIXED) and a typeless legacy schedule are not constrained
+   * here. Called on create and on any update that sends a schedule.
+   */
+  private assertSchedule(schedule: WorkScheduleDto | undefined): void {
+    if (!schedule || schedule.type !== 'SPECIFIC') return;
+    const [shift, ...rest] = schedule.shifts;
+    if (!shift || rest.length > 0 || shift.startTime === shift.endTime) {
+      throw new BadRequestException({
+        code: 'JOB_POSTING_INVALID_SCHEDULE',
+        message: 'Ca giờ cụ thể cần đúng một khung giờ hợp lệ.',
       });
     }
   }
@@ -720,6 +755,7 @@ export class JobPostingService {
       description: posting.description,
       minEducation: posting.minEducation,
       minExperience: posting.minExperience,
+      certificates: posting.certificates ?? null,
       status: posting.status,
       publishedAt: posting.publishedAt
         ? posting.publishedAt.toISOString()
@@ -756,6 +792,7 @@ export class JobPostingService {
       description: posting.description,
       minEducation: posting.minEducation,
       minExperience: posting.minExperience,
+      certificates: posting.certificates ?? null,
       publishedAt: posting.publishedAt
         ? posting.publishedAt.toISOString()
         : null,
@@ -823,7 +860,7 @@ function normalizeSchedule(
   schedule: WorkScheduleDto | undefined,
 ): JobPostingWorkSchedule | null {
   if (!schedule) return null;
-  return {
+  const normalized: JobPostingWorkSchedule = {
     applySameTime: schedule.applySameTime,
     days: [...schedule.days],
     shifts: schedule.shifts.map((shift) => ({
@@ -832,4 +869,17 @@ function normalizeSchedule(
       endTime: shift.endTime,
     })),
   };
+  // Keep `type` only when the client sent it, so a typeless legacy payload
+  // round-trips unchanged (older owner builds keep showing days/shifts).
+  if (schedule.type) {
+    normalized.type = schedule.type as JobPostingWorkSchedule['type'];
+  }
+  return normalized;
+}
+
+/** A single-line free-text field to its stored shape: trimmed non-empty, else null. */
+function normalizeText(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
 }

@@ -25,6 +25,7 @@ import {
   JobInterviewSchedule,
   JobPostingStatus,
   JobPostingWorkSchedule,
+  WORK_SCHEDULE_TYPES,
 } from '../entities/job-posting.entity';
 
 /**
@@ -134,6 +135,15 @@ export class WorkScheduleDto {
   @ValidateNested({ each: true })
   @Type(() => WorkShiftItemDto)
   shifts: WorkShiftItemDto[];
+
+  /**
+   * Schedule kind (Tuyển dụng v2). Optional: older apps omit it and the row is
+   * rendered by days/shifts as before. When 'SPECIFIC' the service requires
+   * exactly one shift whose startTime != endTime (JOB_POSTING_INVALID_SCHEDULE).
+   */
+  @IsOptional()
+  @IsIn(WORK_SCHEDULE_TYPES, { message: 'Loại ca làm việc không hợp lệ' })
+  type?: string;
 }
 
 /** Optional interview schedule attached to a posting (D1). VN wall-clock. */
@@ -186,17 +196,25 @@ export class CreateJobPostingDto {
   @IsIn(SALARY_METHODS, { message: 'Cách tính lương không hợp lệ' })
   salaryMethod: string;
 
+  /**
+   * Salary bounds (Tuyển dụng v2). Both optional + nullable now: both absent =
+   * "Thoả thuận", only min = "Từ X", only max = "Đến X". @IsOptional skips
+   * null/undefined so the range check (max >= min) runs in the service only when
+   * BOTH are set. On a PATCH, undefined keeps the stored value and null clears it.
+   */
   @Type(() => Number)
+  @IsOptional()
   @IsInt()
   @Min(0)
   @Max(MAX_SALARY)
-  salaryMin: number;
+  salaryMin?: number | null;
 
   @Type(() => Number)
+  @IsOptional()
   @IsInt()
   @Min(0)
   @Max(MAX_SALARY)
-  salaryMax: number;
+  salaryMax?: number | null;
 
   @Transform(toIsoDate)
   @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'Ngày bắt đầu không hợp lệ' })
@@ -235,6 +253,17 @@ export class CreateJobPostingDto {
   @Min(0)
   @Max(80)
   minExperience?: number;
+
+  /**
+   * "Bằng cấp, chứng chỉ" — a single free-text line (<=500 chars). Optional:
+   * sanitised to a single line; '' collapses to null in the service. null on an
+   * edit clears it, so @IsOptional (which skips null) is deliberate.
+   */
+  @Transform(singleLine(500))
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  certificates?: string | null;
 
   // ─── Tuyển dụng v2 (additive; all optional at the transport layer) ─────────
 
@@ -401,8 +430,9 @@ export interface OwnerJobPostingDto {
   quantity: number;
   jobType: string;
   salaryMethod: string;
-  salaryMin: number;
-  salaryMax: number;
+  /** null = unset: both null "Thoả thuận", min-only "Từ X", max-only "Đến X". */
+  salaryMin: number | null;
+  salaryMax: number | null;
   startDate: string;
   /** NULL = "Đến khi tắt" (no closing date). */
   endDate: string | null;
@@ -410,6 +440,8 @@ export interface OwnerJobPostingDto {
   description: string;
   minEducation: string | null;
   minExperience: number | null;
+  /** "Bằng cấp, chứng chỉ" free-text line; null when unset / legacy row. */
+  certificates: string | null;
   status: JobPostingStatus;
   publishedAt: string | null;
   // Tuyển dụng v2 (null when unset / legacy row).
@@ -441,8 +473,9 @@ export interface StaffJobPostingDto {
   quantity: number;
   jobType: string;
   salaryMethod: string;
-  salaryMin: number;
-  salaryMax: number;
+  /** null = unset: both null "Thoả thuận", min-only "Từ X", max-only "Đến X". */
+  salaryMin: number | null;
+  salaryMax: number | null;
   startDate: string;
   /** NULL = "Đến khi tắt" (no closing date). */
   endDate: string | null;
@@ -450,6 +483,8 @@ export interface StaffJobPostingDto {
   description: string;
   minEducation: string | null;
   minExperience: number | null;
+  /** "Bằng cấp, chứng chỉ" free-text line; null when unset / legacy row. */
+  certificates: string | null;
   publishedAt: string | null;
   // Tuyển dụng v2 — display-only fields shown on the staff posting detail.
   ageMin: number | null;
