@@ -14,6 +14,7 @@ import { ChatGroupsModule } from './modules/chat-groups/chat-groups.module';
 import { AiReportsModule } from './modules/ai-reports/ai-reports.module';
 import { ApproverIdentityChangeModule } from './modules/stores/approver-identity-change.module';
 import { AdminModule } from './modules/admin/admin.module';
+import { AppSettingsModule } from './modules/app-settings/app-settings.module';
 import { ServeStaticModule } from '@nestjs/serve-static';
 import { BullModule } from '@nestjs/bullmq';
 import { join } from 'path';
@@ -59,6 +60,7 @@ import { getAppBullExtraOptions, getAppScheduleOptions } from './app-runtime.con
     // change to the store owner without a stores-module dependency cycle.
     ApproverIdentityChangeModule,
     AdminModule,
+    AppSettingsModule,
   ],
   controllers: [AppController],
   providers: [AppService],

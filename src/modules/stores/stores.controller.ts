@@ -49,6 +49,7 @@ import { KpiStatus } from './entities/employee-kpi.entity';
 import { KpiRequestStatus } from './entities/kpi-approval-request.entity';
 import { InventoryReportStatus } from './entities/inventory-report.entity';
 import { StoreAccessResolver } from './guards/store-access.resolver';
+import { StoreSetupProgressService } from './store-setup-progress.service';
 
 @ApiTags('Cửa hàng & Vận hành (Stores)')
 @ApiBearerAuth()
@@ -78,6 +79,9 @@ export class StoresController {
     // Optional only so unit doubles built with the six services above still
     // compile; assertStoreMember fails closed without it.
     @Optional() private readonly storeAccess?: StoreAccessResolver,
+    // Optional for the same reason: existing specs construct this controller
+    // positionally. Appended last so those calls keep compiling.
+    @Optional() private readonly setupProgress?: StoreSetupProgressService,
   ) {}
 
   /**
@@ -890,7 +894,31 @@ export class StoresController {
     @Param('id') id: string,
     @Body() body: StoreProbationSettingDto,
   ) {
-    return this.storesService.upsertProbationSetting(id, body);
+    const result = await this.storesService.upsertProbationSetting(id, body);
+    // Onboarding: mark the probation/evaluation step done only after the save
+    // succeeded. markDone swallows its own errors, never failing this request.
+    await this.setupProgress?.markDone(id, 'probation_evaluation');
+    return result;
+  }
+
+  // Onboarding setup progress (owner-only) — derived from store_setup_steps.
+  @StoreOwnerOnly()
+  @Get(':storeId/setup-progress')
+  @ApiOperation({ summary: 'Tiến độ thiết lập cửa hàng (onboarding)' })
+  async getSetupProgress(
+    @Param('storeId') storeId: string,
+    @GetUser() user: any,
+  ) {
+    // StoreOwnerOnlyGuard already restricts this to the store's owner; the
+    // explicit check mirrors the ladder routes (belt-and-suspenders) and gives
+    // a clean 404/403 if the store is missing or not owned by the caller.
+    await this.storesService.assertOwnerStoreAccess(storeId, user.userId);
+    if (!this.setupProgress) {
+      throw new InternalServerErrorException(
+        'Setup progress service unavailable',
+      );
+    }
+    return this.setupProgress.getProgress(storeId);
   }
 
   // Employees
@@ -1359,7 +1387,9 @@ export class StoresController {
     @GetUser() user: any,
   ) {
     await this.storesService.assertOwnerStoreAccess(storeId, user.userId);
-    return this.careerLadderService.createLadder(storeId, body);
+    const result = await this.careerLadderService.createLadder(storeId, body);
+    await this.setupProgress?.markDone(storeId, 'promotion_ladder');
+    return result;
   }
 
   @StoreOwnerOnly()
@@ -1371,7 +1401,9 @@ export class StoresController {
     @GetUser() user: any,
   ) {
     await this.storesService.assertOwnerStoreAccess(storeId, user.userId);
-    return this.careerLadderService.saveStage(storeId, null, body);
+    const result = await this.careerLadderService.saveStage(storeId, null, body);
+    await this.setupProgress?.markDone(storeId, 'promotion_ladder');
+    return result;
   }
 
   @StoreOwnerOnly()
@@ -1384,7 +1416,13 @@ export class StoresController {
     @GetUser() user: any,
   ) {
     await this.storesService.assertOwnerStoreAccess(storeId, user.userId);
-    return this.careerLadderService.saveStage(storeId, rungId, body);
+    const result = await this.careerLadderService.saveStage(
+      storeId,
+      rungId,
+      body,
+    );
+    await this.setupProgress?.markDone(storeId, 'promotion_ladder');
+    return result;
   }
 
   @StoreOwnerOnly()
@@ -1409,7 +1447,13 @@ export class StoresController {
     @GetUser() user: any,
   ) {
     await this.storesService.assertOwnerStoreAccess(storeId, user.userId);
-    return this.careerLadderService.createRung(storeId, ladderId, body);
+    const result = await this.careerLadderService.createRung(
+      storeId,
+      ladderId,
+      body,
+    );
+    await this.setupProgress?.markDone(storeId, 'promotion_ladder');
+    return result;
   }
 
   @StoreOwnerOnly()
@@ -1422,7 +1466,13 @@ export class StoresController {
     @GetUser() user: any,
   ) {
     await this.storesService.assertOwnerStoreAccess(storeId, user.userId);
-    return this.careerLadderService.updateRung(storeId, rungId, body);
+    const result = await this.careerLadderService.updateRung(
+      storeId,
+      rungId,
+      body,
+    );
+    await this.setupProgress?.markDone(storeId, 'promotion_ladder');
+    return result;
   }
 
   @StoreOwnerOnly()
@@ -1447,11 +1497,13 @@ export class StoresController {
     @GetUser() user: any,
   ) {
     await this.storesService.assertOwnerStoreAccess(storeId, user.userId);
-    return this.careerLadderService.setRungCriteria(
+    const result = await this.careerLadderService.setRungCriteria(
       storeId,
       rungId,
       body?.items ?? [],
     );
+    await this.setupProgress?.markDone(storeId, 'promotion_ladder');
+    return result;
   }
 
   @StoreOwnerOnly()

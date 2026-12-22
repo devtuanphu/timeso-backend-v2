@@ -160,6 +160,8 @@ import { EmployeeSkillProgress } from './entities/employee-skill-progress.entity
 import { EmployeeSkillEvaluation } from './entities/employee-skill-evaluation.entity';
 import { StoreCareerSetting } from './entities/store-career-setting.entity';
 import { StoreRequestApprover } from './entities/store-request-approver.entity';
+import { StoreSetupStep } from './entities/store-setup-step.entity';
+import { StoreSetupProgressService } from './store-setup-progress.service';
 import { ApproverScopeService } from './approver-scope.service';
 import { ApproverRequestsService } from './approver-requests.service';
 import { StoresApproversController } from './controllers/stores-approvers.controller';
@@ -264,6 +266,7 @@ import { StoresApproversController } from './controllers/stores-approvers.contro
       CustomShiftRequest,
       EmployeePersonalSchedule,
       StoreRequestApprover,
+      StoreSetupStep,
     ]),
 
     AccountsModule,
@@ -303,6 +306,7 @@ import { StoresApproversController } from './controllers/stores-approvers.contro
   ],
   providers: [
     StoresService,
+    StoreSetupProgressService,
     ApproverScopeService,
     ApproverRequestsService,
     StoreDocumentsService,

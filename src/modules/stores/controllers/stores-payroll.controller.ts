@@ -13,6 +13,7 @@ import {
   NotFoundException,
   Res,
   BadRequestException,
+  Optional,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -22,6 +23,7 @@ import {
   ApiQuery,
 } from '@nestjs/swagger';
 import { StoresService } from '../stores.service';
+import { StoreSetupProgressService } from '../store-setup-progress.service';
 import {
   CreatePayrollRecordDto,
   CreatePayrollWaiverDto,
@@ -83,7 +85,12 @@ import { SaveWageRatesDto } from '../dto/wage-rates.dto';
   StoreOwnerOnlyGuard,
 )
 export class StoresPayrollController {
-  constructor(private readonly storesService: StoresService) {}
+  constructor(
+    private readonly storesService: StoresService,
+    // Optional + appended last so existing positional test doubles still compile.
+    @Optional()
+    private readonly setupProgress?: StoreSetupProgressService,
+  ) {}
 
   // Payroll Settings
   @StoreOwnerOnly()
@@ -112,7 +119,9 @@ export class StoresPayrollController {
     @Param('id') id: string,
     @Body() body: UpdatePayrollSettingDto,
   ) {
-    return this.storesService.upsertPayrollSetting(id, body);
+    const result = await this.storesService.upsertPayrollSetting(id, body);
+    await this.setupProgress?.markDone(id, 'payroll');
+    return result;
   }
 
   @StoreOwnerOnly()
@@ -218,7 +227,9 @@ export class StoresPayrollController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() body: SaveWageRatesDto,
   ) {
-    return this.storesService.saveWageRates(id, body);
+    const result = await this.storesService.saveWageRates(id, body);
+    await this.setupProgress?.markDone(id, 'payroll');
+    return result;
   }
 
   // Monthly Payrolls

@@ -22,6 +22,7 @@ import {
   ApiQuery,
 } from '@nestjs/swagger';
 import { StoresService } from '../stores.service';
+import { StoreSetupProgressService } from '../store-setup-progress.service';
 import { ShiftEndWorkflowService } from '../shift-end-workflow.service';
 import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
 import { StoreAccessGuard } from '../guards/store-access.guard';
@@ -72,6 +73,9 @@ export class StoresSchedulingController {
     // để chỗ dựng controller không qua DI (test) vẫn chạy như trước.
     @Optional()
     private readonly shiftEndWorkflowService?: ShiftEndWorkflowService,
+    // Optional + appended last so existing positional test doubles still compile.
+    @Optional()
+    private readonly setupProgress?: StoreSetupProgressService,
   ) {}
 
   // Shift Registrations — MUST be BEFORE GET ':id' to avoid route conflict
@@ -115,7 +119,9 @@ export class StoresSchedulingController {
     @Param('id') id: string,
     @Body() body: UpdateStoreShiftConfigDto,
   ) {
-    return this.storesService.upsertShiftConfig(id, body);
+    const result = await this.storesService.upsertShiftConfig(id, body);
+    await this.setupProgress?.markDone(id, 'shift_attendance');
+    return result;
   }
 
   @Patch(':id/me/reminder-settings')
@@ -279,7 +285,13 @@ export class StoresSchedulingController {
     @Body() body: CreateWorkShiftDto,
     @GetUser() user: any,
   ) {
-    return this.storesService.createWorkShift(id, body, user.userId);
+    const result = await this.storesService.createWorkShift(
+      id,
+      body,
+      user.userId,
+    );
+    await this.setupProgress?.markDone(id, 'shift_attendance');
+    return result;
   }
 
   @Get(':id/work-shifts')

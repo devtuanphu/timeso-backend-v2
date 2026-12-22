@@ -33,6 +33,8 @@ import { AdminRecruitmentController } from './controllers/admin-recruitment.cont
 import { AdminActivityController } from './controllers/admin-activity.controller';
 import { AdminFeedbackController } from './controllers/admin-feedback.controller';
 import { AdminFeedbackService } from './services/admin-feedback.service';
+import { AdminSettingsController } from './controllers/admin-settings.controller';
+import { AdminSettingsService } from './services/admin-settings.service';
 
 @Module({
   imports: [
@@ -63,6 +65,7 @@ import { AdminFeedbackService } from './services/admin-feedback.service';
     AdminRecruitmentController,
     AdminActivityController,
     AdminFeedbackController,
+    AdminSettingsController,
   ],
   providers: [
     AdminJwtStrategy,
@@ -80,6 +83,7 @@ import { AdminFeedbackService } from './services/admin-feedback.service';
     AdminRecruitmentService,
     AdminActivityService,
     AdminFeedbackService,
+    AdminSettingsService,
   ],
 })
 export class AdminModule {}

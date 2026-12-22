@@ -14,6 +14,7 @@ import {
   Req,
   BadRequestException,
   Logger,
+  Optional,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -24,6 +25,7 @@ import {
   ApiQuery,
 } from '@nestjs/swagger';
 import { StoresService } from '../stores.service';
+import { StoreSetupProgressService } from '../store-setup-progress.service';
 import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
 import { StoreAccessGuard } from '../guards/store-access.guard';
 import { StoreResourceAccessGuard } from '../guards/store-resource-access.guard';
@@ -68,6 +70,9 @@ export class StoresRequestsController {
   constructor(
     private readonly storesService: StoresService,
     private readonly shiftEndWorkflowService: ShiftEndWorkflowService,
+    // Optional + appended last so existing positional test doubles still compile.
+    @Optional()
+    private readonly setupProgress?: StoreSetupProgressService,
   ) {}
 
   // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -304,7 +309,9 @@ export class StoresRequestsController {
     @Param('id') id: string,
     @Body() body: StoreApprovalSettingDto,
   ) {
-    return this.storesService.upsertApprovalSetting(id, body);
+    const result = await this.storesService.upsertApprovalSetting(id, body);
+    await this.setupProgress?.markDone(id, 'approval');
+    return result;
   }
 
   // Owner or scoped approver per request type (service `processRequest` /
