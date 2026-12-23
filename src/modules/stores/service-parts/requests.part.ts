@@ -1,3 +1,4 @@
+import { DEFAULT_APPROVAL_SETTING } from '../store-setup-defaults';
 import {
   NotFoundException,
   BadRequestException,
@@ -365,20 +366,7 @@ export class StoresRequestsPart {
   async createDefaultApprovalSetting(this: StoresService, storeId: string) {
     const defaultSetting = this.approvalSettingRepository.create({
       storeId,
-      enableShiftRegistration: true,
-      enableLeaveRequest: true,
-      enableShiftSwap: true,
-      leaveNoticeHours: 24,
-      leaveLimitPerMonth: 2,
-      swapNoticeHours: 12,
-      swapLimitPerMonth: 2,
-      lateEarlyNoticeHours: 2,
-      lateEarlyLimitPerMonth: 2,
-      shiftRegisterOpenTime: '08:00',
-      shiftRegisterOpenDay: 'Monday',
-      shiftRegisterCloseTime: '00:00',
-      shiftRegisterCloseDay: 'Thursday',
-      personnelWarningHours: 24,
+      ...DEFAULT_APPROVAL_SETTING,
       isActive: true,
     });
     return this.approvalSettingRepository.save(defaultSetting);

@@ -1,3 +1,4 @@
+import { DEFAULT_PROBATION_POLICY } from './store-setup-defaults';
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException, ConflictException, Logger, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, In, MoreThanOrEqual, Between, Not, IsNull, DataSource, EntityManager, Brackets, SelectQueryBuilder } from 'typeorm';
@@ -643,10 +644,7 @@ export class StoresService {
     // store_rung_criteria. Dòng này nay chỉ mang chính sách.
     const defaultSetting = this.probationSettingRepository.create({
       storeId,
-      notifyEvaluation: false,
-      notifyResultToEmployee: false,
-      autoCloseChecklist: false,
-      completionBonus: 0,
+      ...DEFAULT_PROBATION_POLICY,
       isActive: true,
     });
     return this.probationSettingRepository.save(defaultSetting);

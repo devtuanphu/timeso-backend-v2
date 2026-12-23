@@ -1,4 +1,8 @@
 import {
+  DEFAULT_BENEFIT_RULES,
+  DEFAULT_BENEFIT_VALUE,
+} from '../store-setup-defaults';
+import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
@@ -141,7 +145,7 @@ const CUSTOM_RULE_CODE: string = PayrollRuleCode.CUSTOM;
  * tính lương và KHÔNG bị xoá khi lưu thiết lập (xem getPayrollSetting /
  * syncPayrollRulesV2) — không cần migration vì chỉ dùng cột ruleType sẵn có.
  */
-const OTHER_RECORD_RULE_TYPE = 'SYSTEM_OTHER_RECORD';
+export const OTHER_RECORD_RULE_TYPE = 'SYSTEM_OTHER_RECORD';
 const OTHER_RECORD_RULE_NAME = 'Ghi nhận khác';
 
 /** Khoản "Ghi nhận khác" là khoản hệ thống (ẩn khỏi Thiết lập tính lương). */
@@ -522,37 +526,12 @@ export class StoresPayrollPart {
     // bonus/fine rules in the payroll settings.
     // scripts/deactivate_seeded_payroll_rules.sql retires the untouched
     // copies already seeded for existing stores.
-    const defaultRules = [
-      // Benefits
-      {
-        name: 'Làm việc ngày tết',
-        category: PayrollRuleCategory.BENEFIT,
-        ruleType: 'TET_WORK',
-        calcType: PayrollCalcType.AMOUNT,
-        value: 300000,
-      },
-      {
-        name: 'Làm việc ngày lễ',
-        category: PayrollRuleCategory.BENEFIT,
-        ruleType: 'HOLIDAY_WORK',
-        calcType: PayrollCalcType.AMOUNT,
-        value: 300000,
-      },
-      {
-        name: 'Làm việc ban đêm',
-        category: PayrollRuleCategory.BENEFIT,
-        ruleType: 'NIGHT_WORK',
-        calcType: PayrollCalcType.AMOUNT,
-        value: 300000,
-      },
-      {
-        name: 'Sinh nhật/ kỷ nhiệm',
-        category: PayrollRuleCategory.BENEFIT,
-        ruleType: 'BIRTHDAY',
-        calcType: PayrollCalcType.AMOUNT,
-        value: 300000,
-      },
-    ];
+    const defaultRules = DEFAULT_BENEFIT_RULES.map((rule) => ({
+      ...rule,
+      category: PayrollRuleCategory.BENEFIT,
+      calcType: PayrollCalcType.AMOUNT,
+      value: DEFAULT_BENEFIT_VALUE,
+    }));
 
     for (const rule of defaultRules) {
       await this.payrollRuleRepository.save(

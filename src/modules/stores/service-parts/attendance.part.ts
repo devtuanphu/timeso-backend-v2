@@ -1,4 +1,8 @@
 import {
+  DEFAULT_TIMEKEEPING_SETTING,
+  DEFAULT_TIMEKEEPING_SHIFTS,
+} from '../store-setup-defaults';
+import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
@@ -41,10 +45,7 @@ import {
   WorkCycleStatus,
   ShiftAssignmentStatus,
 } from '../entities/shift-management.entity';
-import {
-  DEFAULT_MAX_OVERTIME_MINUTES,
-  StoreTimekeepingSettingDto,
-} from '../dto/store-timekeeping-setting.dto';
+import { StoreTimekeepingSettingDto } from '../dto/store-timekeeping-setting.dto';
 import { WORK_SHIFT_TIME_MESSAGE } from '../dto/work-shift.dto';
 import {
   lockStoreShiftAvailability,
@@ -162,46 +163,12 @@ const assertShiftNamesPresent = (
   }
 };
 
-const DEFAULT_TIMEKEEPING_SHIFTS = [
-  {
-    shiftName: 'Ca sáng (fulltime)',
-    startTime: '07:00:00',
-    endTime: '17:00:00',
-  },
-  {
-    shiftName: 'Ca chiều (fulltime)',
-    startTime: '12:00:00',
-    endTime: '20:00:00',
-  },
-  {
-    shiftName: 'Ca tối (parttime)',
-    startTime: '18:00:00',
-    endTime: '22:00:00',
-  },
-] as const;
-
 const defaultTimekeepingSettingData = (storeId: string) => ({
   storeId,
-  enableFlexibleShift: false,
-  flexibleShiftScope: 'ALL' as const,
+  ...DEFAULT_TIMEKEEPING_SETTING,
+  // Mảng mới mỗi lần gọi: không để hai cửa hàng dùng chung một mảng.
   flexibleShiftEmployeeIds: [] as string[],
-  requireLocation: true,
-  attendanceRadius: 50,
-  requireQrScan: true,
   locationExceptionEmployeeIds: [] as string[],
-  allowedLateMinutes: 0,
-  allowedEarlyLeaveMinutes: null,
-  deductWorkTimeIfLate: true,
-  showLateAlert: true,
-  countFullTimeIfLate: false,
-  earlyCheckinMinutes: 15,
-  lateCheckoutMinutes: 15,
-  maxOvertimeMinutes: DEFAULT_MAX_OVERTIME_MINUTES,
-  restWarningEnabled: false,
-  minRestMinutes: 720,
-  enableOvertimeMultiplier: false,
-  overtimeMultiplier: 1.5,
-  notifyLateShift: false,
   isActive: true,
 });
 

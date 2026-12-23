@@ -26,6 +26,7 @@ import {
 } from '@nestjs/swagger';
 import { StoresService } from '../stores.service';
 import { StoreSetupProgressService } from '../store-setup-progress.service';
+import { touchesApprovalSetup } from '../store-setup-evidence';
 import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
 import { StoreAccessGuard } from '../guards/store-access.guard';
 import { StoreResourceAccessGuard } from '../guards/store-resource-access.guard';
@@ -310,7 +311,11 @@ export class StoresRequestsController {
     @Body() body: StoreApprovalSettingDto,
   ) {
     const result = await this.storesService.upsertApprovalSetting(id, body);
-    await this.setupProgress?.markDone(id, 'approval');
+    // Màn Ca làm & chấm công cũng gọi route này, chỉ để lưu giờ cảnh báo thiếu
+    // người: lần lưu đó không phải thiết lập phê duyệt.
+    if (touchesApprovalSetup(body)) {
+      await this.setupProgress?.markDone(id, 'approval');
+    }
     return result;
   }
 

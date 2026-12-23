@@ -207,7 +207,9 @@ export class StoresPayrollController {
     @Param('id') id: string,
     @Body() body: SavePayslipRowsDto,
   ) {
-    return this.storesService.savePayslipRows(id, body);
+    const result = await this.storesService.savePayslipRows(id, body);
+    await this.setupProgress?.markDone(id, 'payroll');
+    return result;
   }
 
   // Đơn giá lương theo ca / vị trí / khung giờ

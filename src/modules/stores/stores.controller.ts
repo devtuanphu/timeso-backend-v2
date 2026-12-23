@@ -1387,9 +1387,7 @@ export class StoresController {
     @GetUser() user: any,
   ) {
     await this.storesService.assertOwnerStoreAccess(storeId, user.userId);
-    const result = await this.careerLadderService.createLadder(storeId, body);
-    await this.setupProgress?.markDone(storeId, 'promotion_ladder');
-    return result;
+    return this.careerLadderService.createLadder(storeId, body);
   }
 
   @StoreOwnerOnly()
@@ -1402,7 +1400,7 @@ export class StoresController {
   ) {
     await this.storesService.assertOwnerStoreAccess(storeId, user.userId);
     const result = await this.careerLadderService.saveStage(storeId, null, body);
-    await this.setupProgress?.markDone(storeId, 'promotion_ladder');
+    await this.setupProgress?.markDone(storeId, 'probation_evaluation');
     return result;
   }
 
@@ -1421,7 +1419,7 @@ export class StoresController {
       rungId,
       body,
     );
-    await this.setupProgress?.markDone(storeId, 'promotion_ladder');
+    await this.setupProgress?.markDone(storeId, 'probation_evaluation');
     return result;
   }
 
@@ -1434,7 +1432,12 @@ export class StoresController {
     @GetUser() user: any,
   ) {
     await this.storesService.assertOwnerStoreAccess(storeId, user.userId);
-    return this.careerLadderService.reorderStages(storeId, body.rungIds);
+    const result = await this.careerLadderService.reorderStages(
+      storeId,
+      body.rungIds,
+    );
+    await this.setupProgress?.markDone(storeId, 'probation_evaluation');
+    return result;
   }
 
   @StoreOwnerOnly()
@@ -1447,13 +1450,11 @@ export class StoresController {
     @GetUser() user: any,
   ) {
     await this.storesService.assertOwnerStoreAccess(storeId, user.userId);
-    const result = await this.careerLadderService.createRung(
+    return this.careerLadderService.createRung(
       storeId,
       ladderId,
       body,
     );
-    await this.setupProgress?.markDone(storeId, 'promotion_ladder');
-    return result;
   }
 
   @StoreOwnerOnly()
@@ -1466,13 +1467,11 @@ export class StoresController {
     @GetUser() user: any,
   ) {
     await this.storesService.assertOwnerStoreAccess(storeId, user.userId);
-    const result = await this.careerLadderService.updateRung(
+    return this.careerLadderService.updateRung(
       storeId,
       rungId,
       body,
     );
-    await this.setupProgress?.markDone(storeId, 'promotion_ladder');
-    return result;
   }
 
   @StoreOwnerOnly()
@@ -1497,13 +1496,11 @@ export class StoresController {
     @GetUser() user: any,
   ) {
     await this.storesService.assertOwnerStoreAccess(storeId, user.userId);
-    const result = await this.careerLadderService.setRungCriteria(
+    return this.careerLadderService.setRungCriteria(
       storeId,
       rungId,
       body?.items ?? [],
     );
-    await this.setupProgress?.markDone(storeId, 'promotion_ladder');
-    return result;
   }
 
   @StoreOwnerOnly()

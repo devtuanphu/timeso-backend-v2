@@ -1,3 +1,4 @@
+import { DEFAULT_SHIFT_CONFIG } from '../store-setup-defaults';
 import {
   NotFoundException,
   BadRequestException,
@@ -5730,9 +5731,9 @@ export class StoresSchedulingPart {
   async createDefaultShiftConfig(this: StoresService, storeId: string) {
     const defaultConfig = this.shiftConfigRepository.create({
       storeId,
-      daysOff: [WeekDay.SATURDAY, WeekDay.SUNDAY],
-      noApprovalDays: [WeekDay.SATURDAY, WeekDay.SUNDAY],
-      timekeepingRequirement: TimekeepingRequirement.LOCATION_QR_GPS_FACEID,
+      ...DEFAULT_SHIFT_CONFIG,
+      daysOff: [...DEFAULT_SHIFT_CONFIG.daysOff],
+      noApprovalDays: [...DEFAULT_SHIFT_CONFIG.noApprovalDays],
       isActive: true,
     });
     return this.shiftConfigRepository.save(defaultConfig);

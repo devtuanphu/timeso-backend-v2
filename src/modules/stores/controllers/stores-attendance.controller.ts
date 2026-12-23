@@ -14,6 +14,7 @@ import {
   UploadedFiles,
   BadRequestException,
   Logger,
+  Optional,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -40,6 +41,7 @@ import {
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import { ShiftEndWorkflowService } from '../shift-end-workflow.service';
+import { StoreSetupProgressService } from '../store-setup-progress.service';
 
 /**
  * StoresAttendanceController: routes split out of StoresController by domain. Same prefix,
@@ -68,6 +70,9 @@ export class StoresAttendanceController {
     private readonly shiftEndWorkflowService: ShiftEndWorkflowService,
     @InjectQueue('attendance-background')
     private readonly attendanceQueue: Queue,
+    // Optional + appended last so existing positional test doubles still compile.
+    @Optional()
+    private readonly setupProgress?: StoreSetupProgressService,
   ) {}
 
   // Timekeeping Settings
@@ -85,7 +90,9 @@ export class StoresAttendanceController {
     @Body() body: StoreTimekeepingSettingDto,
     @GetUser() user: any,
   ) {
-    return this.storesService.upsertTimekeepingSetting(id, body, user.userId);
+    const result = await this.storesService.upsertTimekeepingSetting(id, body, user.userId);
+    await this.setupProgress?.markDone(id, 'shift_attendance');
+    return result;
   }
 
   // "Cách tính giờ công": theo ca / làm bao nhiêu trả bấy nhiêu.
@@ -110,7 +117,9 @@ export class StoresAttendanceController {
     @Body() body: CreateWorkedTimeRuleDto,
     @GetUser() user: any,
   ) {
-    return this.storesService.createWorkedTimeRule(id, body, user.userId);
+    const result = await this.storesService.createWorkedTimeRule(id, body, user.userId);
+    await this.setupProgress?.markDone(id, 'shift_attendance');
+    return result;
   }
 
   @StoreOwnerOnly()

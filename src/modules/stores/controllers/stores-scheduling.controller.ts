@@ -323,12 +323,14 @@ export class StoresSchedulingController {
     @Body() body: UpdateWorkShiftDto,
     @GetUser() user: any,
   ) {
-    return this.storesService.updateWorkShift(
+    const result = await this.storesService.updateWorkShift(
       storeId,
       shiftId,
       body,
       user.userId,
     );
+    await this.setupProgress?.markDone(storeId, 'shift_attendance');
+    return result;
   }
 
   @StoreOwnerOnly()
@@ -351,7 +353,9 @@ export class StoresSchedulingController {
     @Param('shiftId', ParseUUIDPipe) shiftId: string,
     @GetUser() user: any,
   ) {
-    return this.storesService.deleteWorkShift(storeId, shiftId, user.userId);
+    const result = await this.storesService.deleteWorkShift(storeId, shiftId, user.userId);
+    await this.setupProgress?.markDone(storeId, 'shift_attendance');
+    return result;
   }
 
   // ==================== WORK CYCLE MANAGEMENT ====================

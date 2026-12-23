@@ -9,7 +9,9 @@ import {
   Put,
   Query,
   UseGuards,
+  Optional,
 } from '@nestjs/common';
+import { StoreSetupProgressService } from '../store-setup-progress.service';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 
 import { GetUser } from '../../auth/decorators/get-user.decorator';
@@ -51,6 +53,9 @@ export class StoresApproversController {
     private readonly approverScopeService: ApproverScopeService,
     private readonly approverRequestsService: ApproverRequestsService,
     private readonly jobApplicationService: JobApplicationService,
+    // Optional + appended last so existing positional test doubles still compile.
+    @Optional()
+    private readonly setupProgress?: StoreSetupProgressService,
   ) {}
 
   // ── Config (owner only) ──────────────────────────────────────────────────
@@ -69,7 +74,9 @@ export class StoresApproversController {
     @Param('storeId', uuid) storeId: string,
     @Body() dto: UpsertRequestApproverDto,
   ) {
-    return this.approverScopeService.createApprover(storeId, dto);
+    const result = await this.approverScopeService.createApprover(storeId, dto);
+    await this.setupProgress?.markDone(storeId, 'approval');
+    return result;
   }
 
   @StoreOwnerOnly()
@@ -80,7 +87,9 @@ export class StoresApproversController {
     @Param('approverId', uuid) approverId: string,
     @Body() dto: UpsertRequestApproverDto,
   ) {
-    return this.approverScopeService.updateApprover(storeId, approverId, dto);
+    const result = await this.approverScopeService.updateApprover(storeId, approverId, dto);
+    await this.setupProgress?.markDone(storeId, 'approval');
+    return result;
   }
 
   @StoreOwnerOnly()
