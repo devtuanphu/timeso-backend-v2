@@ -92,8 +92,19 @@ export function isShiftConfigCustomized(row: StoreShiftConfig): boolean {
   );
 }
 
+/**
+ * Quy định đi muộn / về sớm bị bỏ qua: nó được sửa ở Thiết lập tính lương, lưu
+ * lương không có nghĩa là đã thiết lập ca làm & chấm công.
+ */
 export function isTimekeepingCustomized(row: StoreTimekeepingSetting): boolean {
-  return differsFrom(row, DEFAULT_TIMEKEEPING_SETTING);
+  const {
+    allowedLateMinutes: _late,
+    allowedEarlyLeaveMinutes: _early,
+    deductWorkTimeIfLate: _deduct,
+    countFullTimeIfLate: _full,
+    ...defaults
+  } = DEFAULT_TIMEKEEPING_SETTING;
+  return differsFrom(row, defaults);
 }
 
 /** Ca của chủ: không phải ba ca mẫu còn nguyên, không phải ca nhân viên đề xuất. */

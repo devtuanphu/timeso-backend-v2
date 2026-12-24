@@ -1,6 +1,6 @@
 
 import { ApiProperty } from '@nestjs/swagger';
-import { ArrayMaxSize, IsBoolean, IsEnum, IsIn, IsObject, IsUUID, IsNumber, IsOptional, IsString, IsArray, Max, MaxLength, Min, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, IsBoolean, IsEnum, IsIn, IsInt, IsObject, IsUUID, IsNumber, IsOptional, IsString, IsArray, Max, MaxLength, Min, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
 import { PayrollCalculationMethod } from '../entities/store-payroll-setting.entity';
 import {
@@ -10,6 +10,7 @@ import {
   PayrollRuleCode,
 } from '../entities/store-payroll-rule.entity';
 import { IncrementRuleType } from '../entities/store-payroll-increment-rule.entity';
+import { ALLOWED_LATE_MINUTES_MAX } from './store-timekeeping-setting.dto';
 
 // I put some enums in different files. Let's move them to a central place or just redo imports.
 // Actually, I put PayrollCalculationMethod in store-payroll-setting.entity.ts. 
@@ -57,6 +58,28 @@ export class RolePayrollDto {
   @ApiProperty() @IsNumber() allowance: number;
 }
 
+const LATE_GRACE_MESSAGE = `Miễn trừ đi muộn phải là số phút nguyên từ 0 đến ${ALLOWED_LATE_MINUTES_MAX}.`;
+const EARLY_GRACE_MESSAGE = `Miễn trừ về sớm phải là số phút nguyên từ 0 đến ${ALLOWED_LATE_MINUTES_MAX}.`;
+
+/** Quy định đi muộn / về sớm (late-early-policy.ts): chấm công và tiền phạt dùng chung. */
+export class LateEarlyPolicyDto {
+  @ApiProperty({ minimum: 0, maximum: ALLOWED_LATE_MINUTES_MAX })
+  @IsInt({ message: LATE_GRACE_MESSAGE })
+  @Min(0, { message: LATE_GRACE_MESSAGE })
+  @Max(ALLOWED_LATE_MINUTES_MAX, { message: LATE_GRACE_MESSAGE })
+  allowedLateMinutes: number;
+
+  @ApiProperty({ minimum: 0, maximum: ALLOWED_LATE_MINUTES_MAX })
+  @IsInt({ message: EARLY_GRACE_MESSAGE })
+  @Min(0, { message: EARLY_GRACE_MESSAGE })
+  @Max(ALLOWED_LATE_MINUTES_MAX, { message: EARLY_GRACE_MESSAGE })
+  allowedEarlyLeaveMinutes: number;
+
+  @ApiProperty({ description: 'false = tính đủ công dù đi muộn / về sớm' })
+  @IsBoolean()
+  deductWorkTime: boolean;
+}
+
 export class UpdatePayrollSettingDto {
   /**
    * 2 = app gửi đủ danh sách khoản thưởng / vi phạm v2 (cả khoản đang tắt).
@@ -77,4 +100,7 @@ export class UpdatePayrollSettingDto {
   @ApiProperty({ type: [PayrollRuleDto] }) @IsOptional() @IsArray() @ValidateNested({ each: true }) @Type(() => PayrollRuleDto) benefits?: PayrollRuleDto[];
   @ApiProperty({ type: [IncrementRuleDto] }) @IsOptional() @IsArray() @ValidateNested({ each: true }) @Type(() => IncrementRuleDto) incrementRules?: IncrementRuleDto[];
   @ApiProperty({ type: [RolePayrollDto] }) @IsOptional() @IsArray() @ValidateNested({ each: true }) @Type(() => RolePayrollDto) roles?: RolePayrollDto[];
+
+  /** Bỏ trống (app cũ): giữ nguyên quy định chấm công đang có. */
+  @ApiProperty({ required: false, type: LateEarlyPolicyDto }) @IsOptional() @IsObject() @ValidateNested() @Type(() => LateEarlyPolicyDto) lateEarly?: LateEarlyPolicyDto;
 }

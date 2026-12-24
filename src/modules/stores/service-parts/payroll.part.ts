@@ -342,6 +342,14 @@ import {
 } from '../payroll-calculation.utils';
 import { effectiveWindowOf } from '../attendance-time.utils';
 import { creditedWorkedMinutes, resolveAttendanceRules } from '../attendance-rules';
+import {
+  effectiveLateEarlyPolicy,
+  timekeepingColumnsOf,
+  withPolicyGrace,
+  type LateEarlyPolicy,
+} from '../late-early-policy';
+import { StoreTimekeepingSetting } from '../entities/store-timekeeping-setting.entity';
+import { lockStoreShiftAvailability } from '../shift-availability-lock';
 import { resolveWorkedTimeMode, shiftStartKey } from '../worked-time-rules';
 import { StoreWageRate } from '../entities/store-wage-rate.entity';
 import { WorkShift } from '../entities/work-shift.entity';
@@ -616,21 +624,55 @@ export class StoresPayrollPart {
       where: { storeId, isActive: true },
     });
 
+    const fines = rules.filter((r) => r.category === PayrollRuleCategory.FINE);
+    const timekeeping = v2
+      ? await this.timekeepingSettingRepository.findOne({ where: { storeId } })
+      : null;
+
     return {
       ...setting,
       bonuses: rules.filter((r) => r.category === PayrollRuleCategory.BONUS),
-      fines: rules.filter((r) => r.category === PayrollRuleCategory.FINE),
+      fines,
+      ...(v2 ? { lateEarly: effectiveLateEarlyPolicy(timekeeping, fines) } : {}),
       benefits: rules.filter((r) => r.category === PayrollRuleCategory.BENEFIT),
       incrementRules,
       roles,
     };
   }
 
+  /**
+   * Phần chấm công của quy định đi muộn / về sớm. Cùng khoá với
+   * upsertTimekeepingSetting: nó đọc cả dòng rồi ghi lại, chạy chen vào thì
+   * trả số cũ đè lên số vừa lưu.
+   */
+  async saveLateEarlyPolicy(
+    this: StoresService,
+    manager: EntityManager,
+    storeId: string,
+    policy: LateEarlyPolicy,
+  ): Promise<void> {
+    await lockStoreShiftAvailability(manager, storeId);
+    const { setting } = await this.ensureDefaultTimekeepingSetting(
+      manager,
+      storeId,
+    );
+    await manager.update(
+      StoreTimekeepingSetting,
+      { id: setting.id },
+      timekeepingColumnsOf(policy),
+    );
+  }
+
   async upsertPayrollSetting(
     this: StoresService,
     storeId: string,
-    data: UpdatePayrollSettingDto,
+    body: UpdatePayrollSettingDto,
   ) {
+    const { lateEarly } = body;
+    const data: UpdatePayrollSettingDto =
+      lateEarly && body.fines
+        ? { ...body, fines: withPolicyGrace(body.fines, lateEarly) }
+        : body;
     // 1. Update main setting
     let setting = await this.payrollSettingRepository.findOne({
       where: { storeId },
@@ -653,6 +695,10 @@ export class StoresPayrollPart {
     // 2. Sync Rules (Bonuses, Fines, Benefits). One writer per store: two
     // saves at once would both insert a missing rule (and pay it twice).
     const rulesChanged = await this.dataSource.transaction(async (manager) => {
+      // Cùng transaction với khoản phạt: không bao giờ chỉ lưu một nửa. Đứng
+      // trước khoá payroll-rules: luồng khác lấy khoá ca làm rồi mới tới khoá
+      // này, ngược thứ tự thì hai bên chờ nhau.
+      if (lateEarly) await this.saveLateEarlyPolicy(manager, storeId, lateEarly);
       await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
         `payroll-rules:${storeId}`,
       ]);
