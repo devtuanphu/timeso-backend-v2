@@ -6581,6 +6581,12 @@ export class StoresSchedulingPart {
     // chi phí của ca theo đúng công thức lương. Chỉ tính được khi biết cửa hàng
     // (đệm theo request để tránh N× truy vấn). Trường chỉ thêm, client cũ bỏ qua.
     if (!scopedStoreId) return rows;
+    await this.attachRemovedEmployees(
+      scopedStoreId,
+      rows,
+      'employeeId',
+      'employee',
+    );
     const cache = createEstimateCostCache();
     for (const row of rows) {
       const window = effectiveWindowOf(row);

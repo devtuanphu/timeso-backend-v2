@@ -2095,6 +2095,7 @@ export class StoresRequestsPart {
       to,
     );
     if (!overtime.length) {
+      await this.attachRemovedEmployees(storeId, leaves);
       await this.tagLeaveEstimatedCost(storeId, leaves);
       return leaves;
     }
@@ -2102,6 +2103,7 @@ export class StoresRequestsPart {
       (a: any, b: any) =>
         new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
     );
+    await this.attachRemovedEmployees(storeId, merged);
     await this.tagLeaveEstimatedCost(storeId, merged);
     return merged;
     /* return this.leaveRequestRepository.find({
@@ -2115,6 +2117,45 @@ export class StoresRequestsPart {
         'shiftAssignment',
       ],
     }); */
+  }
+
+  /**
+   * Cho nghỉ việc là xoá mềm hồ sơ, nên join thường trả hồ sơ `null` và chủ
+   * thấy yêu cầu cũ "Không xác định". Điền lại hồ sơ của những dòng đó và đánh
+   * dấu `isFormerEmployee` (trường chỉ thêm, client cũ bỏ qua).
+   *
+   * Đọc riêng thay vì `withDeleted` trên truy vấn danh sách: `withDeleted` bỏ
+   * lọc xoá mềm của MỌI bảng, sẽ làm hiện lại cả yêu cầu đã xoá.
+   */
+  async attachRemovedEmployees(
+    this: StoresService,
+    storeId: string,
+    rows: any[],
+    idKey: 'employeeProfileId' | 'employeeId' = 'employeeProfileId',
+    relationKey: 'employeeProfile' | 'employee' = 'employeeProfile',
+  ): Promise<void> {
+    const missing = rows.filter((row) => row[idKey] && !row[relationKey]);
+    if (!missing.length) return;
+    const removed = await this.profileRepository.find({
+      where: { id: In([...new Set(missing.map((row) => row[idKey]))]), storeId },
+      relations: ['account', 'storeRole', 'employeeType'],
+      select: {
+        id: true,
+        employeeTypeId: true,
+        deletedAt: true,
+        account: { id: true, fullName: true, avatar: true },
+        storeRole: { id: true, name: true },
+        employeeType: { id: true, name: true },
+      },
+      withDeleted: true,
+    });
+    const byId = new Map(removed.map((profile) => [profile.id, profile]));
+    for (const row of missing) {
+      const profile = byId.get(row[idKey]);
+      if (!profile) continue;
+      row[relationKey] = profile;
+      row.isFormerEmployee = !!profile.deletedAt;
+    }
   }
 
   /**
@@ -2569,6 +2610,7 @@ export class StoresRequestsPart {
           take: limit,
         })
       : [await this.shiftChangeRequestRepository.find(findOptions), 0];
+    await this.attachRemovedEmployees(storeId, requests);
     const references = await this.resolveShiftChangeReferences(
       storeId,
       requests.flatMap((request) => [
