@@ -100,6 +100,8 @@ import { ShiftAggregationService } from './shift-aggregation.service';
 import { ShiftAggregationController } from './shift-aggregation.controller';
 import { StoresController } from './stores.controller';
 import { StoresPublicController } from './stores-public.controller';
+import { StorePrintController } from './store-print.controller';
+import { StorePrintService } from './store-print.service';
 import { AccountsModule } from '../accounts/accounts.module';
 import { MailModule } from '../mail/mail.module';
 import { ScheduleModule } from '@nestjs/schedule';
@@ -293,6 +295,7 @@ import { StoresApproversController } from './controllers/stores-approvers.contro
     StoresPayrollController,
     StoresAttendanceController,
     StoresPublicController,
+    StorePrintController,
     ShiftAggregationController,
     JobApplicationController,
     JobPostingController,
@@ -327,6 +330,7 @@ import { StoresApproversController } from './controllers/stores-approvers.contro
     ShiftEndWorkflowProcessor,
     JobApplicationService,
     JobPostingService,
+    StorePrintService,
     JobApplicationSelfieStorage,
     JobApplicationSelfieCleanupInterceptor,
     StoreAccessGuard,
