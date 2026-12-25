@@ -164,6 +164,7 @@ export class JobPostingService {
     if (status === JobPostingStatus.PUBLISHED) {
       this.assertNotExpired(endDate);
       this.assertInterviewNotPast(interviewSchedule);
+      this.assertHasImage(dto.images);
     }
 
     const saved = await this.postingRepository.save(
@@ -288,7 +289,18 @@ export class JobPostingService {
     }
     if (dto.industry !== undefined) posting.industry = dto.industry ?? null;
     if (dto.images !== undefined) {
-      posting.images = normalizeStringArray(dto.images);
+      const nextImages = normalizeStringArray(dto.images);
+      // A posting candidates can see (or that resumes without a publish check)
+      // must not lose its last image. One that never had any — created before
+      // the image rule — stays editable as it is.
+      if (
+        (posting.status === JobPostingStatus.PUBLISHED ||
+          posting.status === JobPostingStatus.PAUSED) &&
+        posting.images?.length
+      ) {
+        this.assertHasImage(nextImages);
+      }
+      posting.images = nextImages;
     }
     if (dto.customQuestions !== undefined) {
       posting.customQuestions = normalizeStringArray(dto.customQuestions);
@@ -343,6 +355,11 @@ export class JobPostingService {
       this.assertNotExpired(posting.endDate);
       this.assertAgePair(posting.ageMin, posting.ageMax);
       this.assertInterviewNotPast(posting.interviewSchedule);
+      // First publish needs an image. Resuming a PAUSED posting does not: it
+      // may have gone live before the image rule existed.
+      if (posting.status === JobPostingStatus.DRAFT) {
+        this.assertHasImage(posting.images);
+      }
     }
 
     const patch: Partial<JobPosting> = { status: target };
@@ -702,6 +719,16 @@ export class JobPostingService {
       throw new BadRequestException({
         code: 'JOB_POSTING_INVALID_AGE',
         message: 'Tuổi tối thiểu không được lớn hơn tuổi tối đa.',
+      });
+    }
+  }
+
+  /** Going live requires at least one image. */
+  private assertHasImage(images: string[] | null | undefined): void {
+    if (!images?.length) {
+      throw new BadRequestException({
+        code: 'JOB_POSTING_PUBLISH_IMAGE_REQUIRED',
+        message: 'Vui lòng thêm ít nhất 1 hình ảnh trước khi đăng tin.',
       });
     }
   }
