@@ -26,6 +26,12 @@ export class AdminSettingsController {
     @Body() dto: UpdateSettingsDto,
     @GetAdmin() admin: AuthenticatedAdmin,
   ) {
-    return this.settingsService.update(dto.supportZaloPhone, admin);
+    return this.settingsService.update(
+      {
+        supportZaloPhone: dto.supportZaloPhone,
+        supportZaloLink: dto.supportZaloLink,
+      },
+      admin,
+    );
   }
 }
