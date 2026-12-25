@@ -156,6 +156,7 @@ import { CareerStructureService } from './career/career-structure.service';
 import { CareerEvaluationService } from './career/career-evaluation.service';
 import { CareerProgressService } from './career/career-progress.service';
 import { CareerReminderService } from './career/career-reminder.service';
+import { HomeAlertPushService } from './home-alert-push.service';
 import { StoreDepartment } from './entities/store-department.entity';
 import { CareerRequirement } from './entities/career-requirement.entity';
 import { EmployeeSkillProgress } from './entities/employee-skill-progress.entity';
@@ -319,6 +320,7 @@ import { StoresApproversController } from './controllers/stores-approvers.contro
     CareerEvaluationService,
     CareerProgressService,
     CareerReminderService,
+    HomeAlertPushService,
     StoresCronService,
     DistributedLockService,
     FaceRecognitionService,

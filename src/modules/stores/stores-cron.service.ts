@@ -17,6 +17,7 @@ import { CareerLadderService } from './career-ladder.service';
 import { ShiftReminderService } from './shift-reminder.service';
 import { CareerProgressService } from './career/career-progress.service';
 import { CareerReminderService } from './career/career-reminder.service';
+import { HomeAlertPushService } from './home-alert-push.service';
 
 /** Delay before the start-up reminder reconcile, so boot is not slowed. */
 export const STARTUP_REMINDER_RECONCILE_DELAY_MS = 30_000;
@@ -40,6 +41,7 @@ export class StoresCronService
     // Lộ trình v2; optional để các test dựng tay cron service vẫn chạy.
     @Optional() private readonly careerProgressService?: CareerProgressService,
     @Optional() private readonly careerReminderService?: CareerReminderService,
+    @Optional() private readonly homeAlertPushService?: HomeAlertPushService,
   ) {}
 
   private isReadOnlyMode(): boolean {
@@ -118,6 +120,51 @@ export class StoresCronService
     });
   }
 
+
+  /**
+   * 08:00 mỗi ngày (giờ VN): thông báo tổng hợp "Cần xử lý ngay" cho chủ các
+   * cửa hàng đang có ít nhất một cảnh báo ở thẻ Home. Mỗi cửa hàng một thông
+   * báo mỗi ngày (ngày đã gửi được đánh dấu trong DB nên chạy lại không trùng).
+   */
+  @Cron('0 8 * * *', {
+    name: 'home-alert-digest',
+    timeZone: 'Asia/Ho_Chi_Minh',
+  })
+  async handleHomeAlertDigest() {
+    if (this.isReadOnlyMode() || !this.homeAlertPushService) return;
+
+    await this.lockService.withLock('cron:home-alert-push', 1500, async () => {
+      const startedAt = Date.now();
+      const result = await this.homeAlertPushService!.pushMorningDigest();
+      this.logger.log(
+        `Tổng hợp cảnh báo Home: ${result.stores} cửa hàng, gửi ${result.sent}, lỗi ${result.failed}, ${Date.now() - startedAt}ms`,
+      );
+    });
+  }
+
+  /**
+   * Phút 15 và 45, từ 08:15 đến 21:45 (giờ VN): gửi ngay từng cảnh báo "Cần xử
+   * lý ngay" vừa MỚI xuất hiện. Không chạy ban đêm để không đánh thức chủ quán
+   * — cảnh báo phát sinh trong đêm nằm trong bản tổng hợp 08:00. Dùng chung
+   * khoá với bản tổng hợp để hai job không cùng sửa trạng thái một cửa hàng.
+   */
+  @Cron('15,45 8-21 * * *', {
+    name: 'home-alert-instant',
+    timeZone: 'Asia/Ho_Chi_Minh',
+  })
+  async handleHomeAlertInstant() {
+    if (this.isReadOnlyMode() || !this.homeAlertPushService) return;
+
+    await this.lockService.withLock('cron:home-alert-push', 1500, async () => {
+      const startedAt = Date.now();
+      const result = await this.homeAlertPushService!.pushNewAlerts();
+      if (result.sent || result.failed) {
+        this.logger.log(
+          `Cảnh báo Home mới: ${result.stores} cửa hàng, gửi ${result.sent}, lỗi ${result.failed}, ${Date.now() - startedAt}ms`,
+        );
+      }
+    });
+  }
 
   /**
    * Mỗi giờ (phút 55) và một lần lúc khởi động: xếp lại nhắc trước ca cho MỌI
