@@ -7,10 +7,21 @@ import {
 import { DataSource, EntityManager } from 'typeorm';
 
 import {
+  ACTIVITY_ACTIONS,
   ActivityResourceType,
   renderActivitySummary,
   sanitizeActivityParams,
 } from './activity-log.summary';
+
+/**
+ * Hành động chỉ chủ cửa hàng được xem trong nhật ký; không lọt vào feed của
+ * nhân viên (listForStaff) dù họ là subject. "Tạm ngưng / mở lại thanh toán"
+ * là quyết định nội bộ của chủ, nhân viên không cần thấy.
+ */
+const OWNER_ONLY_ACTIONS: readonly string[] = [
+  ACTIVITY_ACTIONS.PAYSLIP_SUSPENDED,
+  ACTIVITY_ACTIONS.PAYSLIP_RESUMED,
+];
 import { ActivityActorRole } from './entities/activity-log.entity';
 import { EMPLOYED_STATUSES } from './entities/employee-profile.entity';
 
@@ -203,8 +214,10 @@ export class ActivityLogService {
         where: [
           'l.store_id = $1',
           '(l.subject_employee_profile_id = ANY($2::uuid[]) OR l.actor_account_id = $3::uuid)',
+          // Hành động chỉ-chủ không hiện cho nhân viên dù họ là subject.
+          'l.action <> ALL($4::text[])',
         ],
-        values: [storeId, rows.map((row) => row.id), accountId],
+        values: [storeId, rows.map((row) => row.id), accountId, [...OWNER_ONLY_ACTIONS]],
       },
       query,
     );

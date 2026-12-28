@@ -186,8 +186,16 @@ export class PayrollMonthlySummaryResponseDto {
   @ApiProperty({ description: 'Số phiếu lương đã duyệt' })
   totalApproved: number;
 
-  @ApiProperty({ description: 'Số phiếu lương cần duyệt' })
+  @ApiProperty({
+    description: 'Số phiếu lương cần duyệt (không tính phiếu đang tạm ngưng)',
+  })
   totalPendingApproval: number;
+
+  @ApiProperty({
+    description:
+      'Phiếu đang tạm ngưng thanh toán: số lượng và tổng tiền đã trừ khỏi dự chi',
+  })
+  suspended: { count: number; excludedAmount: number };
 
   @ApiProperty()
   salaryFund: number;

@@ -38,6 +38,7 @@ import { StoreOwnerOnly } from '../guards/store-owner-only.decorator';
 import { GetUser } from '../../auth/decorators/get-user.decorator';
 import {
   CreateEmployeeSalaryDto,
+  SuspendEmployeeSalaryDto,
   UpdateEmployeeSalaryDto,
 } from '../dto/employee-salary-write.dto';
 import {
@@ -895,9 +896,12 @@ export class StoresPayrollController {
       undefined,
       true, // chủ xem / trả nốt phiếu của người đã nghỉ
     );
+    // Lý do tạm ngưng chỉ chủ được thấy: truyền account người xem tường minh để
+    // service tự xác định quyền sở hữu.
     return this.storesService.getEmployeeSalaryDetailByMonth(
       employeeProfileId,
       month,
+      user.userId,
     );
   }
 
@@ -916,6 +920,27 @@ export class StoresPayrollController {
     @GetUser() user?: any,
   ) {
     return this.storesService.payEmployeeSalary(id, body, user?.userId);
+  }
+
+  @StoreOwnerOnly()
+  @Post('salaries/:id/suspend')
+  @ApiOperation({ summary: 'Tạm ngưng thanh toán một phiếu lương' })
+  async suspendEmployeeSalary(
+    @Param('id') id: string,
+    @Body() body: SuspendEmployeeSalaryDto,
+    @GetUser() user?: any,
+  ) {
+    return this.storesService.suspendEmployeeSalary(id, body, user?.userId);
+  }
+
+  @StoreOwnerOnly()
+  @Post('salaries/:id/resume')
+  @ApiOperation({ summary: 'Mở lại thanh toán một phiếu lương đã tạm ngưng' })
+  async resumeEmployeeSalary(
+    @Param('id') id: string,
+    @GetUser() user?: any,
+  ) {
+    return this.storesService.resumeEmployeeSalary(id, user?.userId);
   }
 
   @StoreOwnerOnly()

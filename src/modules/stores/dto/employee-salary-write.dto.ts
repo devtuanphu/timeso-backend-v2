@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
+  IsBoolean,
   IsNotEmpty,
   IsNumber,
   IsObject,
@@ -8,6 +9,7 @@ import {
   IsString,
   IsUUID,
   MaxLength,
+  MinLength,
 } from 'class-validator';
 
 /**
@@ -109,6 +111,28 @@ export class UpdateEmployeeSalaryDto {
   @IsString()
   @MaxLength(2000)
   notes?: string;
+}
+
+/**
+ * Body của POST salaries/:id/suspend. `reason` bắt buộc (đã trim, 1..500 ký tự).
+ * `excludeFromTotal` mặc định false: ngưng nhưng vẫn tính vào dự chi của tháng.
+ */
+export class SuspendEmployeeSalaryDto {
+  @ApiProperty({ description: 'Lý do tạm ngưng', maxLength: 500 })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @IsNotEmpty()
+  @MinLength(1)
+  @MaxLength(500)
+  reason: string;
+
+  @ApiPropertyOptional({
+    description: 'Trừ phiếu này khỏi dự chi của tháng',
+    default: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  excludeFromTotal?: boolean = false;
 }
 
 export class CreateEmployeeSalaryDto extends UpdateEmployeeSalaryDto {

@@ -55,6 +55,8 @@ export const ACTIVITY_ACTIONS = {
   SALARY_ADVANCE_CANCELLED: 'salary_advance.cancelled',
 
   PAYSLIP_PAID: 'payslip.paid',
+  PAYSLIP_SUSPENDED: 'payslip.suspended',
+  PAYSLIP_RESUMED: 'payslip.resumed',
   SALARY_ADJUSTMENT_CREATED: 'salary_adjustment.created',
 
   EMPLOYEE_ADDED: 'employee.added',
@@ -371,6 +373,11 @@ export function renderActivitySummary(entry: ActivitySummaryInput): string {
       return `${actor} huỷ yêu cầu ứng lương${forMonth(p)}`;
     case A.PAYSLIP_PAID:
       return `${actor} thanh toán lương${forMonth(p)} cho ${subject}`;
+    // Không kèm lý do tạm ngưng (dữ liệu nhạy cảm): chỉ nêu hành động.
+    case A.PAYSLIP_SUSPENDED:
+      return `${actor} tạm ngưng thanh toán lương${forMonth(p)} của ${subject}`;
+    case A.PAYSLIP_RESUMED:
+      return `${actor} mở lại thanh toán lương${forMonth(p)} của ${subject}`;
     case A.SALARY_ADJUSTMENT_CREATED:
       return `${actor} ${
         p.direction === 'decrease' ? 'giảm' : 'tăng'

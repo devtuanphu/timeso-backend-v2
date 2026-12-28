@@ -392,7 +392,24 @@ describe('activity log hooks', () => {
       transaction: jest.fn((callback: any) =>
         callback({
           createQueryBuilder: () => claim,
-          getRepository: () => service.employeePaymentHistoryRepository,
+          // payEmployeeSalary now locks the salary row FOR UPDATE and reads the
+          // active suspension in a separate statement before claiming payment.
+          getRepository: (entity: any) => {
+            if (entity?.name === 'EmployeeSalary') {
+              return {
+                findOne: jest.fn().mockResolvedValue({
+                  id: 'sal-1',
+                  netSalary: 7000000,
+                  notes: null,
+                  paymentStatus: PaymentStatus.PENDING,
+                }),
+              };
+            }
+            if (entity?.name === 'EmployeeSalarySuspension') {
+              return { findOne: jest.fn().mockResolvedValue(null) };
+            }
+            return service.employeePaymentHistoryRepository;
+          },
         }),
       ),
     };

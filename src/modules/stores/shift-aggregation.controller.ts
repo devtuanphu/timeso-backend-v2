@@ -72,6 +72,38 @@ export class ShiftAggregationController {
   }
 
   /**
+   * GET /stores/:storeId/shifts/operations-details?from=YYYY-MM-DD&to=YYYY-MM-DD
+   * Home chủ — popup chi tiết của thẻ "Vận hành & Hiệu suất": từng lượt (nhân
+   * viên × ca) đã duyệt, không nghỉ phép. KHAI BÁO TRƯỚC ':storeId/shifts/:shiftSlotId'
+   * để "operations-details" không bị bắt nhầm thành shiftSlotId.
+   */
+  @StoreOwnerOnly()
+  @Get(':storeId/shifts/operations-details')
+  async getOperationsDetails(
+    @Param('storeId') storeId: string,
+    @Query('from') from: string,
+    @Query('to') to: string,
+    @GetUser() user: any,
+  ) {
+    return this.aggService.getOperationsDetails({ storeId, from, to, ownerAccountId: user.userId });
+  }
+
+  /**
+   * GET /stores/:storeId/staff-movements?from=YYYY-MM-DD&to=YYYY-MM-DD
+   * Home chủ — popup "Biến động nhân sự": người vào làm / nghỉ việc trong kỳ.
+   */
+  @StoreOwnerOnly()
+  @Get(':storeId/staff-movements')
+  async getStaffMovements(
+    @Param('storeId') storeId: string,
+    @Query('from') from: string,
+    @Query('to') to: string,
+    @GetUser() user: any,
+  ) {
+    return this.aggService.getStaffMovements({ storeId, from, to, ownerAccountId: user.userId });
+  }
+
+  /**
    * GET /stores/:storeId/home-alerts
    * Home chủ — thẻ "Cần xử lý ngay": thiếu nhân sự / hiệu quả giảm / vượt quỹ lương.
    */

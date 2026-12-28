@@ -30,6 +30,7 @@ import { ProductExportType } from './entities/product-export-type.entity';
 import { MonthlyPayroll } from './entities/monthly-payroll.entity';
 import { SalaryConfig } from './entities/salary-config.entity';
 import { EmployeeSalary } from './entities/employee-salary.entity';
+import { EmployeeSalarySuspension } from './entities/employee-salary-suspension.entity';
 import { KpiType } from './entities/kpi-type.entity';
 import { KpiUnit } from './entities/kpi-unit.entity';
 import { KpiPeriod } from './entities/kpi-period.entity';
@@ -203,6 +204,7 @@ import { StoresApproversController } from './controllers/stores-approvers.contro
       MonthlyPayroll,
       SalaryConfig,
       EmployeeSalary,
+      EmployeeSalarySuspension,
       KpiType,
       KpiUnit,
       KpiPeriod,

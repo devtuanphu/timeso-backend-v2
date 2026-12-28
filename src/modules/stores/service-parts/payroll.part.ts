@@ -72,6 +72,7 @@ import {
   EmployeeSalary,
   PaymentStatus,
 } from '../entities/employee-salary.entity';
+import { EmployeeSalarySuspension } from '../entities/employee-salary-suspension.entity';
 import { FeedbackStatus } from '../entities/feedback.entity';
 import { EmployeeMonthlySummary } from '../entities/employee-monthly-summary.entity';
 import {
@@ -391,6 +392,7 @@ import {
   vnDateString,
   vnMiddayInstant,
   VnMonth,
+  vnMonthFromParts,
   vnMonthOf,
   vnMonthOfDateString,
 } from '../../../common/utils/vn-calendar';
@@ -2184,10 +2186,18 @@ export class StoresPayrollPart {
     totalPenalty: number;
     totalPendingApproval: number;
   }> {
+    // Dự chi (và bản sao totalPendingApproval) BỎ phiếu đang tạm ngưng VÀ được
+    // đánh dấu trừ khỏi tổng (exclude_from_total). Thưởng / phạt vẫn tính đủ.
     const raw = await manager
       .getRepository(EmployeeSalary)
       .createQueryBuilder('salary')
-      .select('COALESCE(SUM(salary.netSalary), 0)', 'estimatedPayment')
+      .select(
+        `COALESCE(SUM(salary.netSalary) FILTER (WHERE salary.id NOT IN (
+            SELECT s.employee_salary_id FROM employee_salary_suspensions s
+             WHERE s.resumed_at IS NULL AND s.deleted_at IS NULL
+               AND s.exclude_from_total = true)), 0)`,
+        'estimatedPayment',
+      )
       .addSelect('COALESCE(SUM(salary.bonus), 0)', 'totalBonus')
       .addSelect('COALESCE(SUM(salary.penalty), 0)', 'totalPenalty')
       .where('salary.monthlyPayrollId = :payrollId', { payrollId })
@@ -3970,21 +3980,50 @@ export class StoresPayrollPart {
       changePercent: calculateChange(current || 0, previous || 0),
     });
 
-    // 3. Count approved and pending salaries
-    const [totalApproved, totalPendingApproval] = await Promise.all([
-      this.employeeSalaryRepository.count({
-        where: {
-          monthlyPayroll: { storeId, month: currentMonth },
-          paymentStatus: In([PaymentStatus.APPROVED, PaymentStatus.PAID]),
-        },
-      }),
-      this.employeeSalaryRepository.count({
-        where: {
-          monthlyPayroll: { storeId, month: currentMonth },
-          paymentStatus: PaymentStatus.PENDING,
-        },
-      }),
-    ]);
+    // 3. Count approved and pending salaries. Phiếu đang tạm ngưng KHÔNG tính
+    // vào "cần duyệt" (totalPendingApproval) — nó được tách sang `suspended`.
+    const totalApproved = await this.employeeSalaryRepository.count({
+      where: {
+        monthlyPayroll: { storeId, month: currentMonth },
+        paymentStatus: In([PaymentStatus.APPROVED, PaymentStatus.PAID]),
+      },
+    });
+
+    let totalPendingApproval = 0;
+    let suspended = { count: 0, excludedAmount: 0 };
+    if (currentPayroll) {
+      totalPendingApproval = await this.employeeSalaryRepository
+        .createQueryBuilder('salary')
+        .where('salary.monthlyPayrollId = :pid', { pid: currentPayroll.id })
+        .andWhere('salary.paymentStatus = :pending', {
+          pending: PaymentStatus.PENDING,
+        })
+        .andWhere(
+          `NOT EXISTS (SELECT 1 FROM employee_salary_suspensions s
+             WHERE s.employee_salary_id = salary.id
+               AND s.resumed_at IS NULL AND s.deleted_at IS NULL)`,
+        )
+        .getCount();
+
+      const suspendedRaw = await this.employeeSalaryRepository
+        .createQueryBuilder('salary')
+        .innerJoin(
+          'employee_salary_suspensions',
+          's',
+          's.employee_salary_id = salary.id AND s.resumed_at IS NULL AND s.deleted_at IS NULL',
+        )
+        .where('salary.monthlyPayrollId = :pid', { pid: currentPayroll.id })
+        .select('COUNT(*)', 'count')
+        .addSelect(
+          `COALESCE(SUM(salary.netSalary) FILTER (WHERE s.exclude_from_total = true), 0)`,
+          'excludedAmount',
+        )
+        .getRawOne<{ count: string; excludedAmount: string }>();
+      suspended = {
+        count: Number(suspendedRaw?.count || 0),
+        excludedAmount: Number(suspendedRaw?.excludedAmount || 0),
+      };
+    }
 
     return {
       estimatedPayment: Number(currentPayroll?.estimatedPayment || 0),
@@ -4002,6 +4041,7 @@ export class StoresPayrollPart {
       ),
       totalApproved,
       totalPendingApproval,
+      suspended,
       salaryFund: Number(currentPayroll?.salaryFund || 0),
       salaryFundTotalStore,
       estimatedPaymentTotalStore,
@@ -5229,8 +5269,26 @@ export class StoresPayrollPart {
       });
     }
 
+    // 5. Gắn lần tạm ngưng đang hiệu lực (chủ xem danh sách phiếu lương).
+    const salaryIds = filteredSalaries.map((salary) => salary.id);
+    const suspensions = salaryIds.length
+      ? await this.dataSource.getRepository(EmployeeSalarySuspension).find({
+          where: { employeeSalaryId: In(salaryIds), resumedAt: IsNull() },
+        })
+      : [];
+    const suspensionBySalaryId = new Map(
+      suspensions.map((s) => [s.employeeSalaryId, s]),
+    );
+    const salariesWithSuspension = filteredSalaries.map((salary) =>
+      Object.assign(salary, {
+        suspension: this.suspensionView(
+          suspensionBySalaryId.get(salary.id) ?? null,
+        ),
+      }),
+    );
+
     return {
-      salaries: filteredSalaries,
+      salaries: salariesWithSuspension,
       typeCounts,
     };
   }
@@ -6261,13 +6319,41 @@ export class StoresPayrollPart {
     // trước khi ghi lịch sử (trước đây ghi hai lần trả).
     const paidAt = new Date();
     const paymentHistory = await this.dataSource.transaction(async (manager) => {
+      // Khoá hàng phiếu lương FOR UPDATE rồi mới đọc trạng thái tạm ngưng ở một
+      // câu riêng: NOT EXISTS lồng trong UPDATE sẽ dùng ảnh chụp cũ, nên một
+      // lần tạm ngưng chạy song song có thể lọt. Khoá hàng cũng chốt chống bấm
+      // trả hai lần (lần sau chờ, đọc lại thấy đã trả).
+      const locked = await manager.getRepository(EmployeeSalary).findOne({
+        where: { id: salary.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!locked) {
+        throw new NotFoundException('Không tìm thấy phiếu lương');
+      }
+      if (locked.paymentStatus === PaymentStatus.PAID) {
+        throw new BadRequestException(
+          'Phiếu lương này đã được thanh toán trước đó',
+        );
+      }
+      const suspension = await manager
+        .getRepository(EmployeeSalarySuspension)
+        .findOne({
+          where: { employeeSalaryId: salary.id, resumedAt: IsNull() },
+        });
+      if (suspension) {
+        throw new ConflictException({
+          code: 'SALARY_SUSPENDED',
+          message:
+            'Phiếu lương đang tạm ngưng thanh toán. Hãy mở lại trước khi trả lương.',
+        });
+      }
       const claimed = await manager
         .createQueryBuilder()
         .update(EmployeeSalary)
         .set({
           paymentStatus: PaymentStatus.PAID,
           paidAt,
-          notes: data.notes || salary.notes,
+          notes: data.notes || locked.notes,
         })
         .where('id = :id', { id: salary.id })
         .andWhere('payment_status <> :paid', { paid: PaymentStatus.PAID })
@@ -6281,7 +6367,9 @@ export class StoresPayrollPart {
         employeeProfileId: salary.employeeProfileId,
         storeId: store.id,
         storeName: store.name,
-        amount: salary.netSalary,
+        // Số tiền đọc DƯỚI khoá, không phải bản đọc trước đó (phiếu có thể vừa
+        // được tính lại ở giữa).
+        amount: locked.netSalary,
         salaryMonth: salary.month,
         paymentDate: paidAt,
         paymentMethod: data.paymentMethod || 'Chuyển khoản',
@@ -6310,10 +6398,188 @@ export class StoresPayrollPart {
     };
   }
 
+  /** View công khai của một lần tạm ngưng (không lộ suspended_by / id). */
+  suspensionView(
+    this: StoresService,
+    suspension: EmployeeSalarySuspension | null,
+  ): { reason: string; excludeFromTotal: boolean; suspendedAt: string } | null {
+    if (!suspension) return null;
+    const at =
+      suspension.suspendedAt instanceof Date
+        ? suspension.suspendedAt
+        : new Date(suspension.suspendedAt);
+    return {
+      reason: suspension.reason,
+      excludeFromTotal: !!suspension.excludeFromTotal,
+      suspendedAt: at.toISOString(),
+    };
+  }
+
+  /** Lần tạm ngưng đang hiệu lực của một phiếu (chưa mở lại, chưa xoá mềm). */
+  async loadActiveSuspension(
+    this: StoresService,
+    salaryId: string,
+    manager?: EntityManager,
+  ): Promise<EmployeeSalarySuspension | null> {
+    const repo = (manager ?? this.dataSource.manager).getRepository(
+      EmployeeSalarySuspension,
+    );
+    return repo.findOne({
+      where: { employeeSalaryId: salaryId, resumedAt: IsNull() },
+    });
+  }
+
+  /** VnMonth của mốc tháng (date column 'YYYY-MM-01' đọc về local-midnight). */
+  private vnMonthOfPayslip(this: StoresService, month: Date): VnMonth {
+    const d = month instanceof Date ? month : new Date(month);
+    const vn = vnMonthFromParts(d.getFullYear(), d.getMonth() + 1);
+    if (!vn) throw new BadRequestException('Tháng lương không hợp lệ');
+    return vn;
+  }
+
+  /**
+   * Tạm ngưng thanh toán MỘT phiếu lương. Phiếu đã trả (PAID) không ngưng được
+   * (400). Đang ngưng sẵn thì trả lại lần ngưng hiện tại, không thêm hàng thứ
+   * hai. Thứ tự khoá KHỚP recompute/rebuild/checkout: khoá tháng (advisory, qua
+   * findOrCreateMonthlyPayroll) TRƯỚC, rồi FOR UPDATE hàng phiếu, rồi mới đọc
+   * trạng thái tạm ngưng ở câu riêng. Có đổi tổng tháng nên gọi
+   * refreshMonthlyPayrollTotals trong cùng transaction.
+   */
+  async suspendEmployeeSalary(
+    this: StoresService,
+    salaryId: string,
+    data: { reason: string; excludeFromTotal?: boolean },
+    actorAccountId?: string,
+  ) {
+    const salary = await this.employeeSalaryRepository.findOne({
+      where: { id: salaryId },
+      relations: ['monthlyPayroll'],
+    });
+    if (!salary) throw new NotFoundException('Không tìm thấy phiếu lương');
+    if (salary.paymentStatus === PaymentStatus.PAID) {
+      throw new BadRequestException(
+        'Phiếu lương đã thanh toán, không thể tạm ngưng',
+      );
+    }
+    const storeId = salary.monthlyPayroll.storeId;
+    const month = this.vnMonthOfPayslip(salary.month);
+
+    const { suspension, created } = await this.dataSource.transaction(
+      async (manager) => {
+        const payroll = await this.findOrCreateMonthlyPayroll(
+          storeId,
+          month,
+          manager,
+        );
+        const locked = await manager.getRepository(EmployeeSalary).findOne({
+          where: { id: salaryId },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (!locked) throw new NotFoundException('Không tìm thấy phiếu lương');
+        if (locked.paymentStatus === PaymentStatus.PAID) {
+          throw new BadRequestException(
+            'Phiếu lương đã thanh toán, không thể tạm ngưng',
+          );
+        }
+        const existing = await manager
+          .getRepository(EmployeeSalarySuspension)
+          .findOne({ where: { employeeSalaryId: salaryId, resumedAt: IsNull() } });
+        if (existing) {
+          // Đang ngưng sẵn: trả lại lần hiện tại, không thêm hàng thứ hai.
+          return { suspension: existing, created: false };
+        }
+        const repo = manager.getRepository(EmployeeSalarySuspension);
+        const saved = await repo.save(
+          repo.create({
+            employeeSalaryId: salaryId,
+            storeId,
+            reason: data.reason,
+            excludeFromTotal: !!data.excludeFromTotal,
+            suspendedBy: actorAccountId ?? null,
+          }),
+        );
+        await this.refreshMonthlyPayrollTotals(manager, payroll.id);
+        return { suspension: saved, created: true };
+      },
+    );
+
+    if (created) {
+      // Sau commit, không đẩy push cho nhân viên; không kèm lý do (nhạy cảm).
+      await this.logActivity(null, {
+        storeId,
+        actorAccountId: actorAccountId ?? null,
+        subjectEmployeeProfileId: salary.employeeProfileId,
+        action: ACTIVITY_ACTIONS.PAYSLIP_SUSPENDED,
+        resourceType: 'payslip',
+        resourceId: salary.id,
+        params: { month: this.activityMonth(salary.month) },
+      });
+    }
+
+    return { suspension: this.suspensionView(suspension) };
+  }
+
+  /**
+   * Mở lại thanh toán một phiếu đang tạm ngưng. Không đang ngưng → trả null.
+   * Cùng thứ tự khoá như suspend. Trả về { suspension: null } (sau khi mở lại
+   * không còn lần ngưng nào đang hiệu lực).
+   */
+  async resumeEmployeeSalary(
+    this: StoresService,
+    salaryId: string,
+    actorAccountId?: string,
+  ) {
+    const salary = await this.employeeSalaryRepository.findOne({
+      where: { id: salaryId },
+      relations: ['monthlyPayroll'],
+    });
+    if (!salary) throw new NotFoundException('Không tìm thấy phiếu lương');
+    const storeId = salary.monthlyPayroll.storeId;
+    const month = this.vnMonthOfPayslip(salary.month);
+
+    const resumed = await this.dataSource.transaction(async (manager) => {
+      const payroll = await this.findOrCreateMonthlyPayroll(
+        storeId,
+        month,
+        manager,
+      );
+      const locked = await manager.getRepository(EmployeeSalary).findOne({
+        where: { id: salaryId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!locked) throw new NotFoundException('Không tìm thấy phiếu lương');
+      const existing = await manager
+        .getRepository(EmployeeSalarySuspension)
+        .findOne({ where: { employeeSalaryId: salaryId, resumedAt: IsNull() } });
+      if (!existing) return false;
+      existing.resumedAt = new Date();
+      existing.resumedBy = actorAccountId ?? null;
+      await manager.getRepository(EmployeeSalarySuspension).save(existing);
+      await this.refreshMonthlyPayrollTotals(manager, payroll.id);
+      return true;
+    });
+
+    if (resumed) {
+      await this.logActivity(null, {
+        storeId,
+        actorAccountId: actorAccountId ?? null,
+        subjectEmployeeProfileId: salary.employeeProfileId,
+        action: ACTIVITY_ACTIONS.PAYSLIP_RESUMED,
+        resourceType: 'payslip',
+        resourceId: salary.id,
+        params: { month: this.activityMonth(salary.month) },
+      });
+    }
+
+    return { suspension: null };
+  }
+
   async getEmployeeSalaryDetailByMonth(
     this: StoresService,
     employeeProfileId: string,
     monthStr: string,
+    /** Account của người xem: chỉ chủ cửa hàng mới thấy `suspension`. */
+    viewerAccountId?: string,
   ) {
     const parsedMonth = parseVnMonthInput(monthStr);
     if (!parsedMonth) throw new BadRequestException('Tháng không hợp lệ');
@@ -6375,6 +6641,21 @@ export class StoresPayrollPart {
       payrollStatusText = `Chưa chi trả lương tháng ${monthLabel}`;
     }
 
+    // Lý do tạm ngưng là dữ liệu nhạy cảm: route này nhân viên cũng gọi được,
+    // nên chỉ gắn `suspension` khi người xem là chủ cửa hàng. Xác định quyền sở
+    // hữu tường minh từ account người xem (không suy từ việc qua được guard).
+    let viewerIsOwner = false;
+    if (viewerAccountId) {
+      const store = await this.storeRepository.findOne({
+        where: { id: profile.storeId },
+        select: ['id', 'ownerAccountId'],
+      });
+      viewerIsOwner = !!store && store.ownerAccountId === viewerAccountId;
+    }
+    const suspension = viewerIsOwner
+      ? this.suspensionView(await this.loadActiveSuspension(salaryRecord.id))
+      : undefined;
+
     return {
       employeeInfo: {
         fullName: profile.account?.fullName,
@@ -6401,6 +6682,8 @@ export class StoresPayrollPart {
       ...this.removedPayslipFigures(salaryRecord),
       // Lịch sử thanh toán
       paymentHistory: paymentHistory,
+      // Chỉ chủ: chi tiết lần tạm ngưng (null nếu không có). Nhân viên không có.
+      ...(viewerIsOwner ? { suspension } : {}),
     };
   }
 

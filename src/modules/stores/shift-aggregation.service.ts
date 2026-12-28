@@ -206,6 +206,99 @@ export interface OperationsSummaryResponse {
 }
 
 /**
+ * Một lượt (nhân viên × ca) đã phân loại, dùng CHUNG cho thẻ "Vận hành &
+ * Hiệu suất" (operations-summary) và popup chi tiết của nó (operations-details).
+ * Cùng một nguồn nên số trên thẻ và số dòng popup không bao giờ lệch. Đã loại
+ * các lượt nghỉ phép đã duyệt (như thẻ bỏ qua chúng). Giờ ngoài kế hoạch chỉ
+ * tính cho lượt có chấm công vào — đúng quy tắc của thẻ.
+ */
+interface OperationShiftRow {
+  assignmentId: string;
+  employeeProfileId: string;
+  workDate: string;
+  shiftName: string;
+  startTime: string;
+  endTime: string;
+  checkInTime: string | null;
+  checkOutTime: string | null;
+  ended: boolean;
+  completed: boolean;
+  autoCheckedOut: boolean;
+  attended: boolean;
+  late: boolean;
+  lateMinutes: number;
+  earlyArrivalMinutes: number;
+  overtimeMinutes: number;
+}
+
+/**
+ * Home chủ — popup chi tiết của thẻ "Vận hành & Hiệu suất" (GET
+ * shifts/operations-details). Mỗi dòng là một lượt (nhân viên × ca) đã duyệt,
+ * không nghỉ phép — tổng/đếm các dòng bằng đúng số trên thẻ operations-summary.
+ */
+export interface OperationsDetailItem {
+  assignmentId: string;
+  employeeProfileId: string;
+  fullName: string;
+  avatar: string | null;
+  /** Mã NV hiển thị, cùng định dạng thẻ nhân viên của app chủ (NV-XXXX). */
+  employeeCode: string;
+  departmentName: string | null;
+  roleName: string | null;
+  /** 'YYYY-MM-DD' ngày làm của ca. */
+  workDate: string;
+  shiftName: string;
+  /** "HH:mm" giờ vào / ra hiệu lực (sau khi duyệt đi trễ / về sớm). */
+  startTime: string;
+  endTime: string;
+  /** ISO thời điểm chấm công vào / ra, null khi chưa có. */
+  checkInTime: string | null;
+  checkOutTime: string | null;
+  /** Ca đã hết giờ (theo giờ hiệu lực) hoặc đã chấm ra. */
+  ended: boolean;
+  /** Ca đã hết giờ và nhân viên tự chấm ra (ca hệ thống tự đóng không tính). */
+  completed: boolean;
+  autoCheckedOut: boolean;
+  /** Có chấm công vào. */
+  attended: boolean;
+  /** late_minutes > 0 (đã trừ mức cho phép). */
+  late: boolean;
+  lateMinutes: number;
+  earlyArrivalMinutes: number;
+  overtimeMinutes: number;
+}
+
+export interface OperationsDetailsResponse {
+  from: string;
+  to: string;
+  items: OperationsDetailItem[];
+}
+
+/**
+ * Home chủ — popup "Biến động nhân sự" (GET staff-movements). joined = người
+ * có joined_at trong kỳ, left = người có left_at (hoặc deleted_at) trong kỳ,
+ * tính theo ngày lịch Việt Nam (bao cả hai đầu). Bỏ hồ sơ PENDING.
+ */
+export interface StaffMovementItem {
+  employeeProfileId: string;
+  fullName: string;
+  avatar: string | null;
+  employeeCode: string;
+  departmentName: string | null;
+  roleName: string | null;
+  employeeTypeName: string | null;
+  /** ISO thời điểm vào / nghỉ (giờ Việt Nam, +07:00). */
+  at: string;
+}
+
+export interface StaffMovementsResponse {
+  from: string;
+  to: string;
+  joined: StaffMovementItem[];
+  left: StaffMovementItem[];
+}
+
+/**
  * Home chủ — thẻ "Cần xử lý ngay" (GET :storeId/home-alerts). Mỗi cảnh báo là
  * null khi không kích hoạt; `count` = số cảnh báo khác null. Shape ổn định +
  * additive để owner app cũ không vỡ khi thêm trường.
@@ -277,6 +370,8 @@ export interface ShiftSummaryResponse {
   hoursChange: number;
   totalShifts: number;
   totalLeaveEmployees: number;
+  /** Số nhân viên có lương ước tính > 0 trong kỳ (additive). */
+  paidEmployees: number;
   /**
    * Số liệu kỳ liền trước cùng độ dài (additive) — Home chủ vẽ hàng ▲/▼
    * chênh lệch tuyệt đối (Figma 837:2: "▲ 5 nv", "▲ 1 ca", "▲ 3h", "▲ 250k").
@@ -286,6 +381,7 @@ export interface ShiftSummaryResponse {
     totalShifts: number;
     totalHours: number;
     totalSalary: number;
+    paidEmployees: number;
   };
 }
 
@@ -521,6 +617,25 @@ const changedPlannedHours = (
  */
 export const computeEmployeeDelta = (current: number, prev: number): number =>
   Math.round((Number(current) || 0) - (Number(prev) || 0));
+
+/**
+ * Mã nhân viên hiển thị, cùng định dạng thẻ nhân viên của app chủ
+ * ("NV-XXXX" — 4 ký tự đầu của id, viết hoa). Backend không có cột mã riêng.
+ */
+export const formatEmployeeCode = (profileId: string): string =>
+  profileId ? `NV-${String(profileId).slice(0, 4).toUpperCase()}` : '';
+
+/**
+ * Mốc VN mộc 'YYYY-MM-DD 00:00:00' của NGÀY LIỀN SAU `date` ('YYYY-MM-DD'), để
+ * so kiểu nửa mở `>= from 00:00 AND < (to+1) 00:00` (bao trọn ngày `to`). Dựng
+ * qua Date.UTC + getUTC* nên không lệch theo vùng giờ máy chủ.
+ */
+export const vnDayAfterMarker = (date: string): string => {
+  const [year, month, day] = String(date).slice(0, 10).split('-').map(Number);
+  const next = new Date(Date.UTC(year, month - 1, day + 1));
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${next.getUTCFullYear()}-${pad(next.getUTCMonth() + 1)}-${pad(next.getUTCDate())} 00:00:00`;
+};
 
 import { StoreWageRate } from './entities/store-wage-rate.entity';
 import {
@@ -860,11 +975,13 @@ export class ShiftAggregationService {
       hoursChange,
       totalShifts: current.totalShifts,
       totalLeaveEmployees: current.totalLeaveEmployees,
+      paidEmployees: current.paidEmployees,
       previous: {
         totalEmployees: prev.totalEmployees,
         totalShifts: prev.totalShifts,
         totalHours: Math.round(prev.totalHours * 10) / 10,
         totalSalary: prev.totalSalary,
+        paidEmployees: prev.paidEmployees,
       },
     };
   }
@@ -893,6 +1010,71 @@ export class ShiftAggregationService {
     this.requireDateRange(from, to);
     const now = params.now ?? new Date();
 
+    // Cùng nguồn với popup chi tiết (operations-details): tổng/đếm các dòng
+    // bằng đúng số ở đây, nên thẻ và popup không bao giờ lệch.
+    const rows = await this.collectOperationShifts({ storeId, from, to, now });
+
+    let dueShifts = 0;
+    let completedShifts = 0;
+    let attendedShifts = 0;
+    let lateShifts = 0;
+    let earlyArrivalMinutes = 0;
+    let overtimeMinutes = 0;
+    for (const r of rows) {
+      if (r.ended) {
+        dueShifts += 1;
+        // Hệ thống tự đóng ca (quên chấm ra) không tính là hoàn thành.
+        if (r.completed) completedShifts += 1;
+      }
+      if (r.attended) {
+        attendedShifts += 1;
+        // Trễ = số phút trễ đã ghi nhận lúc chấm công (đã trừ mức cho phép) —
+        // đúng số tính phạt và nhãn "đúng giờ / đi trễ" ở các màn khác.
+        if (r.late) lateShifts += 1;
+      }
+      // Giờ ngoài kế hoạch đã được gắn về 0 cho lượt không chấm công vào trong
+      // collectOperationShifts, nên cộng mọi dòng vẫn giữ nguyên số cũ.
+      earlyArrivalMinutes += r.earlyArrivalMinutes;
+      overtimeMinutes += r.overtimeMinutes;
+    }
+
+    const percent = (part: number, whole: number) =>
+      whole > 0 ? Math.round((part / whole) * 1000) / 10 : null;
+    const hours = (minutes: number) => Math.round((minutes / 60) * 10) / 10;
+    return {
+      from,
+      to,
+      taskCompletionRate: percent(completedShifts, dueShifts),
+      completedShifts,
+      dueShifts,
+      lateRate: percent(lateShifts, attendedShifts),
+      lateShifts,
+      attendedShifts,
+      offPlanHours: hours(earlyArrivalMinutes + overtimeMinutes),
+      earlyArrivalHours: hours(earlyArrivalMinutes),
+      overtimeHours: hours(overtimeMinutes),
+    };
+  }
+
+  /**
+   * Chỉ đọc. Lấy + phân loại từng lượt (nhân viên × ca) cho thẻ "Vận hành &
+   * Hiệu suất" và popup của nó. CỐ Ý không nạp quan hệ nhân viên (account /
+   * role / department): thẻ summary không cần, chỉ popup mới nạp thêm theo
+   * employeeProfileId. Luật phân loại trùng khít getOperationsSummary cũ:
+   * - Chu kỳ ACTIVE/EXPIRED, chỉ lượt APPROVED/CONFIRMED/COMPLETED.
+   * - Bỏ lượt nghỉ phép đã duyệt (onLeave).
+   * - ended: đã chấm ra HOẶC giờ hiệu lực đã qua `now`.
+   * - completed: đã kết thúc và nhân viên tự chấm ra (ca tự đóng không tính).
+   * - Giờ vào sớm / ra muộn chỉ tính cho lượt có chấm công vào (bằng 0 nếu
+   *   không) — nên tổng mọi dòng = số phút của thẻ.
+   */
+  private async collectOperationShifts(params: {
+    storeId: string;
+    from: string;
+    to: string;
+    now: Date;
+  }): Promise<OperationShiftRow[]> {
+    const { storeId, from, to, now } = params;
     const assignments = await this.shiftAssignmentRepo
       .createQueryBuilder('sa')
       .leftJoinAndSelect('sa.shiftSlot', 'slot')
@@ -919,16 +1101,14 @@ export class ShiftAggregationService {
         .map((assignment) => ({ assignment, slot: assignment.shiftSlot })),
     );
 
-    let dueShifts = 0;
-    let completedShifts = 0;
-    let attendedShifts = 0;
-    let lateShifts = 0;
-    let earlyArrivalMinutes = 0;
-    let overtimeMinutes = 0;
+    const rows: OperationShiftRow[] = [];
     for (const a of assignments) {
-      if (effects.get(a.id)?.onLeave) continue;
+      const effect = effects.get(a.id);
+      if (effect?.onLeave) continue;
+      const slot = a.shiftSlot;
       const autoCheckedOut = !!(a.isAutoCheckout || a.autoCheckoutReason);
-      const checkedOut = !!a.checkOutTime || a.status === ShiftAssignmentStatus.COMPLETED;
+      const checkedOut =
+        !!a.checkOutTime || a.status === ShiftAssignmentStatus.COMPLETED;
       let ended = checkedOut;
       try {
         const { end } = effectiveWindowOf(a);
@@ -936,38 +1116,187 @@ export class ShiftAggregationService {
       } catch {
         // Giờ ca không đọc được: chỉ tính khi đã chấm công ra.
       }
-      if (ended) {
-        dueShifts += 1;
-        // Hệ thống tự đóng ca (quên chấm ra) không tính là hoàn thành.
-        if (checkedOut && !autoCheckedOut) completedShifts += 1;
-      }
-      if (!a.checkInTime) continue;
-      attendedShifts += 1;
-      // Trễ = số phút trễ đã ghi nhận lúc chấm công (đã trừ mức cho phép) —
-      // đúng số tính phạt và nhãn "đúng giờ / đi trễ" ở các màn khác.
-      if ((Number(a.lateMinutes) || 0) > 0) lateShifts += 1;
-      const deltas = attendanceDeltasOf(a);
-      if (!deltas) continue;
-      earlyArrivalMinutes += deltas.earlyArrivalMinutes;
-      overtimeMinutes += deltas.overtimeMinutes;
+      const attended = !!a.checkInTime;
+      const lateMinutes = Number(a.lateMinutes) || 0;
+      // Chỉ tính vào sớm / ra muộn khi có chấm công vào (giống thẻ cũ).
+      const deltas = attended ? attendanceDeltasOf(a) : null;
+      rows.push({
+        assignmentId: a.id,
+        employeeProfileId: a.employeeId,
+        workDate: String(slot?.workDate ?? '').slice(0, 10),
+        shiftName: slot?.workShift?.shiftName || 'Ca làm việc',
+        startTime:
+          effect?.effectiveStartTime ??
+          requestHHmm(slot?.startTime || slot?.workShift?.startTime) ??
+          '',
+        endTime:
+          effect?.effectiveEndTime ??
+          requestHHmm(slot?.endTime || slot?.workShift?.endTime) ??
+          '',
+        checkInTime: a.checkInTime ? new Date(a.checkInTime).toISOString() : null,
+        checkOutTime: a.checkOutTime
+          ? new Date(a.checkOutTime).toISOString()
+          : null,
+        ended,
+        completed: ended && checkedOut && !autoCheckedOut,
+        autoCheckedOut,
+        attended,
+        late: attended && lateMinutes > 0,
+        lateMinutes,
+        earlyArrivalMinutes: deltas?.earlyArrivalMinutes ?? 0,
+        overtimeMinutes: deltas?.overtimeMinutes ?? 0,
+      });
     }
+    return rows;
+  }
 
-    const percent = (part: number, whole: number) =>
-      whole > 0 ? Math.round((part / whole) * 1000) / 10 : null;
-    const hours = (minutes: number) => Math.round((minutes / 60) * 10) / 10;
-    return {
-      from,
-      to,
-      taskCompletionRate: percent(completedShifts, dueShifts),
-      completedShifts,
-      dueShifts,
-      lateRate: percent(lateShifts, attendedShifts),
-      lateShifts,
-      attendedShifts,
-      offPlanHours: hours(earlyArrivalMinutes + overtimeMinutes),
-      earlyArrivalHours: hours(earlyArrivalMinutes),
-      overtimeHours: hours(overtimeMinutes),
-    };
+  /**
+   * Home chủ — popup chi tiết của thẻ "Vận hành & Hiệu suất". Dùng chung
+   * collectOperationShifts với thẻ summary nên các dòng đối chiếu chính xác với
+   * số trên thẻ. Người đã nghỉ (hồ sơ xoá mềm) vẫn hiện tên nhờ `withDeleted`.
+   * Không trả số điện thoại / hợp đồng / trường nhạy cảm nào khác.
+   */
+  async getOperationsDetails(params: {
+    storeId: string;
+    from: string;
+    to: string;
+    ownerAccountId: string;
+    now?: Date;
+  }): Promise<OperationsDetailsResponse> {
+    const { storeId, from, to } = params;
+    await this.assertOwnerStoreAccess(storeId, params.ownerAccountId);
+    this.requireDateRange(from, to);
+    const now = params.now ?? new Date();
+
+    const rows = await this.collectOperationShifts({ storeId, from, to, now });
+    const profileIds = [
+      ...new Set(rows.map((r) => r.employeeProfileId).filter(Boolean)),
+    ];
+    const profiles = profileIds.length
+      ? await this.employeeProfileRepo.find({
+          where: { id: In(profileIds) },
+          relations: ['account', 'storeRole', 'department'],
+          // Người đã rời đi bị xoá mềm nhưng vẫn phải hiện tên (findProfileIncludingRemoved).
+          withDeleted: true,
+        })
+      : [];
+    const byId = new Map(profiles.map((p) => [p.id, p]));
+
+    const items: OperationsDetailItem[] = rows.map((r) => {
+      const p = byId.get(r.employeeProfileId);
+      return {
+        assignmentId: r.assignmentId,
+        employeeProfileId: r.employeeProfileId,
+        fullName: p?.account?.fullName || 'Nhân viên',
+        avatar: p?.account?.avatar || null,
+        employeeCode: formatEmployeeCode(r.employeeProfileId),
+        departmentName: p?.department?.name ?? null,
+        roleName: p?.storeRole?.name ?? null,
+        workDate: r.workDate,
+        shiftName: r.shiftName,
+        startTime: r.startTime,
+        endTime: r.endTime,
+        checkInTime: r.checkInTime,
+        checkOutTime: r.checkOutTime,
+        ended: r.ended,
+        completed: r.completed,
+        autoCheckedOut: r.autoCheckedOut,
+        attended: r.attended,
+        late: r.late,
+        lateMinutes: r.lateMinutes,
+        earlyArrivalMinutes: r.earlyArrivalMinutes,
+        overtimeMinutes: r.overtimeMinutes,
+      };
+    });
+    // workDate giảm dần, rồi theo tên (vi).
+    items.sort((a, b) =>
+      a.workDate !== b.workDate
+        ? a.workDate < b.workDate
+          ? 1
+          : -1
+        : a.fullName.localeCompare(b.fullName, 'vi'),
+    );
+
+    return { from, to, items };
+  }
+
+  /**
+   * Home chủ — popup "Biến động nhân sự". joined = người có joined_at trong kỳ,
+   * left = người có left_at (cũ thì deleted_at) trong kỳ, theo ngày lịch Việt
+   * Nam (bao cả hai đầu). Bỏ hồ sơ PENDING (đơn ứng tuyển chưa duyệt).
+   *
+   * joined_at / left_at / deleted_at là `timestamp` KHÔNG kèm vùng, lưu giờ
+   * tường VN (máy chủ chạy giờ VN) — cùng quy ước với getEmployeeOverview. Nên
+   * mốc kỳ dựng dạng chuỗi VN mộc ('YYYY-MM-DD 00:00:00') và so trực tiếp, còn
+   * `at` trả về được to_char + '+07:00' (không phụ thuộc vùng giờ máy chủ).
+   */
+  async getStaffMovements(params: {
+    storeId: string;
+    from: string;
+    to: string;
+    ownerAccountId: string;
+  }): Promise<StaffMovementsResponse> {
+    const { storeId, from, to } = params;
+    await this.assertOwnerStoreAccess(storeId, params.ownerAccountId);
+    this.requireDateRange(from, to);
+
+    const start = `${from} 00:00:00`;
+    const endExclusive = vnDayAfterMarker(to);
+    const [joined, left] = await Promise.all([
+      this.loadStaffMovements(storeId, 'p.joined_at', start, endExclusive),
+      this.loadStaffMovements(
+        storeId,
+        'COALESCE(p.left_at, p.deleted_at)',
+        start,
+        endExclusive,
+      ),
+    ]);
+    return { from, to, joined, left };
+  }
+
+  /**
+   * SQL thô (như getEmployeeOverview) để: (1) không bị bộ lọc xoá mềm tự thêm,
+   * nên người đã nghỉ vẫn ra; (2) so timestamp mộc VN trực tiếp; (3) to_char
+   * mốc thời gian + '+07:00' cho `at`. `instant` là biểu thức cột đã kiểm soát
+   * (hằng trong code), không phải dữ liệu người dùng.
+   */
+  private async loadStaffMovements(
+    storeId: string,
+    instant: string,
+    start: string,
+    endExclusive: string,
+  ): Promise<StaffMovementItem[]> {
+    const rows: Array<Record<string, string | null>> =
+      await this.employeeProfileRepo.query(
+        `SELECT p.id AS "employeeProfileId",
+                a.full_name AS "fullName",
+                a.avatar AS avatar,
+                dept.name AS "departmentName",
+                role.name AS "roleName",
+                etype.name AS "employeeTypeName",
+                to_char(${instant}, 'YYYY-MM-DD"T"HH24:MI:SS') || '+07:00' AS at
+           FROM employee_profiles p
+           LEFT JOIN accounts a ON a.id = p.account_id
+           LEFT JOIN store_roles role ON role.id = p.store_role_id
+           LEFT JOIN store_departments dept ON dept.id = p.department_id
+           LEFT JOIN store_employee_types etype ON etype.id = p.employee_type_id
+          WHERE p.store_id = $1
+            AND p.employment_status <> $2
+            AND ${instant} >= $3::timestamp
+            AND ${instant} < $4::timestamp
+          ORDER BY ${instant} DESC`,
+        [storeId, EmploymentStatus.PENDING, start, endExclusive],
+      );
+    return (rows ?? []).map((row) => ({
+      employeeProfileId: String(row.employeeProfileId),
+      fullName: row.fullName || 'Nhân viên',
+      avatar: row.avatar || null,
+      employeeCode: formatEmployeeCode(String(row.employeeProfileId)),
+      departmentName: row.departmentName ?? null,
+      roleName: row.roleName ?? null,
+      employeeTypeName: row.employeeTypeName ?? null,
+      at: String(row.at),
+    }));
   }
 
   // ── 3b. Home alerts ("Cần xử lý ngay") ────────────────────────────────────
@@ -2770,23 +3099,36 @@ export class ShiftAggregationService {
     let totalHours = 0;
     const employeeIds = new Set<string>();
     const slotIds = new Set<string>();
+    // Lương ước tính cộng dồn theo nhân viên: "có lương" = tổng > 0 trong kỳ.
+    const salaryByEmployee = new Map<string, number>();
     for (const a of assignments) {
       const effect = effects.get(a.id);
       if (a.shiftSlotId) slotIds.add(a.shiftSlotId);
       // Approved absence: no pay, no hours, not a person on the schedule.
       if (effect?.onLeave) continue;
-      totalSalary += this.estimateAssignmentSalary(
+      const assignmentSalary = this.estimateAssignmentSalary(
         a,
         undefined,
         daysOff,
         changedPlannedHours(effect),
         wageRules,
       );
+      totalSalary += assignmentSalary;
       totalHours +=
         a.workedMinutes && a.workedMinutes > 0
           ? this.assignmentHours(a)
           : (changedPlannedHours(effect) ?? this.assignmentHours(a));
-      if (a.employeeId) employeeIds.add(a.employeeId);
+      if (a.employeeId) {
+        employeeIds.add(a.employeeId);
+        salaryByEmployee.set(
+          a.employeeId,
+          (salaryByEmployee.get(a.employeeId) ?? 0) + assignmentSalary,
+        );
+      }
+    }
+    let paidEmployees = 0;
+    for (const salary of salaryByEmployee.values()) {
+      if (salary > 0) paidEmployees += 1;
     }
 
     return {
@@ -2797,6 +3139,7 @@ export class ShiftAggregationService {
       totalRequiredEmployees:
         slotResult?.totalRequired == null ? null : Number(slotResult.totalRequired) || 0,
       totalLeaveEmployees: leaveRows.length,
+      paidEmployees,
     };
   }
 
