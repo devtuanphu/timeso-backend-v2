@@ -38,11 +38,16 @@ import {
   MarkChatGroupReadDto,
   OpenDirectChatDto,
   SearchChatMessagesQueryDto,
+  SendChatImageDto,
   SendChatMessageDto,
 } from './dto/chat-v2.dto';
 import { ChatRuntimeHttpGuard } from './chat-runtime-http.guard';
 import { ChatAbuseProtectionService } from './chat-abuse-protection.service';
 import { groupAvatarMulterConfig } from './group-avatar-upload';
+import {
+  chatImageInvalid,
+  chatImageMulterConfig,
+} from './chat-image-upload';
 
 @ApiTags('Chat Groups')
 @ApiBearerAuth()
@@ -261,6 +266,55 @@ export class ChatGroupsController {
     response.status(result.httpStatus);
     const { httpStatus: _httpStatus, ...body } = result;
     return body;
+  }
+
+  @Post(':id/messages/image')
+  @ApiOperation({
+    summary: 'Gửi tin nhắn ảnh (multipart: file, clientMessageId, content?)',
+  })
+  @UseInterceptors(FileInterceptor('file', chatImageMulterConfig))
+  async sendImageMessage(
+    @Param('id', ParseUUIDPipe) id: string,
+    @UploadedFile() file: Express.Multer.File | undefined,
+    @Body() dto: SendChatImageDto,
+    @Request() req,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    this.abuseProtection.assertHttp('send', req.user.userId, req.ip);
+    if (!file?.buffer?.length) {
+      throw chatImageInvalid();
+    }
+    const result = await this.messageCommands.sendImageMessage(
+      id,
+      req.user.userId,
+      file.buffer,
+      dto,
+    );
+    response.status(result.httpStatus);
+    const { httpStatus: _httpStatus, ...body } = result;
+    return body;
+  }
+
+  @Get(':id/images/:fileName')
+  @ApiOperation({ summary: 'Tải ảnh của một tin nhắn trong nhóm (có xác thực)' })
+  async getChatImage(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('fileName') fileName: string,
+    @Request() req,
+    @Res() res: Response,
+  ) {
+    this.abuseProtection.assertHttp('image', req.user.userId, req.ip);
+    const { absolutePath, contentType } =
+      await this.messageQueries.resolveChatImage(id, req.user.userId, fileName);
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    // Nội dung riêng của nhóm: không cho cache dùng chung (proxy/CDN).
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.sendFile(absolutePath, (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).json({ statusCode: 404, message: 'Không tìm thấy ảnh' });
+      }
+    });
   }
 
   @Get(':id/messages')

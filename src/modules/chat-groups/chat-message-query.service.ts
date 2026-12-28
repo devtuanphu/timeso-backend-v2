@@ -1,5 +1,19 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
+import { access } from 'fs/promises';
+import { isAbsolute, join, resolve } from 'path';
 import { DataSource, EntityManager } from 'typeorm';
+
+import {
+  CHAT_IMAGE_DIR,
+  chatImageContentType,
+  chatImageUrl,
+  isSafeChatImageFilename,
+} from './chat-image-upload';
 
 import {
   ChatAuthorizationService,
@@ -762,5 +776,65 @@ export class ChatMessageQueryService {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > maximum) {
       throw new BadRequestException('limit không hợp lệ');
     }
+  }
+
+  /**
+   * Giải quyết một ảnh chat để route có xác thực phục vụ lại. Chặn chặt chẽ:
+   * - tên tệp phải đúng mẫu uuid.(jpg|png|webp) — loại path traversal;
+   * - phải là thành viên nhóm (requireGroupAccess);
+   * - trong nhóm phải có một tin NHẮC đúng attachmentUrl này (và là ảnh), tôn
+   *   trọng mốc "đã xoá hộp thoại" của người xem (sequence > cleared_sequence);
+   * - tệp phải còn trên đĩa.
+   * Mọi trường hợp thiếu đều trả 404 (không lộ tồn tại của tệp/nhóm khác).
+   */
+  async resolveChatImage(
+    groupId: string,
+    accountId: string,
+    fileName: string,
+  ): Promise<{ absolutePath: string; contentType: string }> {
+    if (!isSafeChatImageFilename(fileName)) {
+      throw new NotFoundException('Không tìm thấy ảnh');
+    }
+    const context = await this.authorization.requireGroupAccess(
+      groupId,
+      accountId,
+    );
+
+    const builder = this.dataSource
+      .getRepository(ChatMessage)
+      .createQueryBuilder('message')
+      .where('message.groupId = :groupId', { groupId })
+      .andWhere('message.messageType = :image', { image: 'image' })
+      .andWhere('message.sequence IS NOT NULL')
+      .andWhere('message.attachmentUrl = :url', {
+        url: chatImageUrl(groupId, fileName),
+      });
+    // "Xoá hộp thoại": không phục vụ ảnh của tin trước mốc đã xoá của người xem.
+    if (context.member?.clearedSequence) {
+      builder.andWhere('message.sequence > :clearedSequence', {
+        clearedSequence: context.member.clearedSequence,
+      });
+    }
+    const referencing = await builder.getExists();
+    if (!referencing) {
+      throw new NotFoundException('Không tìm thấy ảnh');
+    }
+
+    // Tên tệp đã khớp mẫu nghiêm ngặt (không có '/', '\\', '..'); vẫn ràng
+    // đường dẫn phải nằm trong thư mục ảnh chat như một lớp chặn cuối.
+    const baseDir = resolve(CHAT_IMAGE_DIR);
+    const absolutePath = resolve(join(baseDir, fileName));
+    if (
+      !isAbsolute(absolutePath) ||
+      (absolutePath !== baseDir && !absolutePath.startsWith(baseDir + '/'))
+    ) {
+      throw new NotFoundException('Không tìm thấy ảnh');
+    }
+    try {
+      await access(absolutePath);
+    } catch {
+      throw new NotFoundException('Không tìm thấy ảnh');
+    }
+    return { absolutePath, contentType: chatImageContentType(fileName) };
   }
 }

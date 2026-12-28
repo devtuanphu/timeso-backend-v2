@@ -4,15 +4,30 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { randomUUID } from 'crypto';
+import { mkdir, unlink, writeFile } from 'fs/promises';
+import { join } from 'path';
 import { DataSource, EntityManager, QueryFailedError } from 'typeorm';
 
 import { isAppReadOnlyMode } from '../../common/utils/app-read-only-mode';
 import { ChatAuthorizationService } from './chat-authorization.service';
 import { chatIdempotencyConflict, chatNotReady } from './chat-errors';
+import {
+  detectImageExtension,
+  stripImageMetadata,
+} from './group-avatar-upload';
+import {
+  CHAT_IMAGE_DIR,
+  CHAT_IMAGE_PLACEHOLDER,
+  chatImageCorrupt,
+  chatImageInvalid,
+  chatImageUrl,
+} from './chat-image-upload';
 import { isChatPushIntentEnabled } from './chat-realtime.config';
 import { mapChatMessage } from './chat-message.mapper';
 import { validateChatContent } from './chat-message.utils';
 import {
+  SendChatImageDto,
   SendChatMessageDto,
   SendChatMessageResponseDto,
 } from './dto/chat-v2.dto';
@@ -46,7 +61,99 @@ export class ChatMessageCommandService {
       throw chatNotReady();
     }
     const content = validateChatContent(dto.content);
+    return this.persistMessage(groupId, accountId, {
+      clientMessageId: dto.clientMessageId,
+      content,
+      messageType: 'text',
+      attachmentUrl: null,
+      attachmentName: null,
+      attachmentSize: null,
+    });
+  }
 
+  /**
+   * Gửi ảnh. Giống tin văn bản nhưng có tệp: kiểm quyền TRƯỚC khi ghi tệp, nhận
+   * ra đúng là ảnh (magic bytes), xoá metadata (EXIF/GPS) rồi ghi vào thư mục
+   * riêng. Dùng CHUNG `persistMessage` với tin văn bản (sequence, con trỏ đọc,
+   * outbox, push intent). Tệp bị XOÁ ở mọi nhánh không lưu tin mới: trùng
+   * clientMessageId (dedup), 409 xung đột, lỗi transaction, vi phạm unique.
+   */
+  async sendImageMessage(
+    groupId: string,
+    accountId: string,
+    image: Buffer,
+    dto: SendChatImageDto,
+  ): Promise<SendResult> {
+    if (isAppReadOnlyMode(this.configService)) {
+      throw chatNotReady();
+    }
+    // Chú thích: cùng kiểm tra/giới hạn với văn bản; rỗng → '[Hình ảnh]'.
+    const caption = typeof dto.content === 'string' ? dto.content : '';
+    const content =
+      caption.trim().length > 0
+        ? validateChatContent(caption)
+        : CHAT_IMAGE_PLACEHOLDER;
+
+    // Quyền truy cập + quyền gửi TRƯỚC khi ghi tệp (persistMessage kiểm lại
+    // trong transaction để đảm bảo nguyên tử).
+    const context = await this.authorization.requireGroupAccess(
+      groupId,
+      accountId,
+    );
+    this.requireSendPermission(context.group, accountId);
+
+    const extension = detectImageExtension(image);
+    if (!extension) throw chatImageInvalid();
+    let clean: Buffer;
+    try {
+      clean = stripImageMetadata(image, extension);
+    } catch {
+      throw chatImageCorrupt();
+    }
+
+    const fileName = `${randomUUID()}${extension}`;
+    const filePath = join(CHAT_IMAGE_DIR, fileName);
+    await mkdir(CHAT_IMAGE_DIR, { recursive: true });
+    await writeFile(filePath, clean);
+
+    try {
+      const result = await this.persistMessage(groupId, accountId, {
+        clientMessageId: dto.clientMessageId,
+        content,
+        messageType: 'image',
+        attachmentUrl: chatImageUrl(groupId, fileName),
+        attachmentName: 'Hình ảnh',
+        attachmentSize: clean.length,
+      });
+      // Dedup: không lưu tin mới → tệp vừa ghi là mồ côi, xoá đi.
+      if (result.deduplicated) {
+        await unlink(filePath).catch(() => undefined);
+      }
+      return result;
+    } catch (error) {
+      await unlink(filePath).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /**
+   * Phần dùng chung của gửi văn bản và gửi ảnh: transaction gán sequence, dời
+   * con trỏ đọc của người gửi, ghi outbox MESSAGE_CREATED_V1 (+ push intent) và
+   * chống trùng theo clientMessageId. `messageType`/`attachment*` do bên gọi
+   * truyền vào.
+   */
+  private async persistMessage(
+    groupId: string,
+    accountId: string,
+    input: {
+      clientMessageId: string;
+      content: string;
+      messageType: 'text' | 'image';
+      attachmentUrl: string | null;
+      attachmentName: string | null;
+      attachmentSize: number | null;
+    },
+  ): Promise<SendResult> {
     try {
       return await this.dataSource.transaction(async (manager) => {
         const context = await this.authorization.requireGroupAccess(
@@ -60,22 +167,23 @@ export class ChatMessageCommandService {
           manager,
           groupId,
           accountId,
-          dto.clientMessageId,
+          input.clientMessageId,
         );
         if (existing) {
-          return this.resolveExisting(existing, content);
+          return this.resolveExisting(existing, input.content, input.messageType);
         }
 
         const messages = manager.getRepository(ChatMessage);
         const message = messages.create({
           groupId,
           senderId: accountId,
-          clientMessageId: dto.clientMessageId,
-          content,
-          messageType: 'text',
-          attachmentUrl: null,
-          attachmentName: null,
-          attachmentSize: null,
+          clientMessageId: input.clientMessageId,
+          content: input.content,
+          messageType: input.messageType,
+          attachmentUrl: input.attachmentUrl,
+          attachmentName: input.attachmentName,
+          attachmentSize:
+            input.attachmentSize === null ? null : String(input.attachmentSize),
           readBy: [accountId],
         });
         const saved = await messages.save(message);
@@ -144,10 +252,10 @@ export class ChatMessageCommandService {
         this.dataSource.manager,
         groupId,
         accountId,
-        dto.clientMessageId,
+        input.clientMessageId,
       );
       if (!existing) throw error;
-      return this.resolveExisting(existing, content);
+      return this.resolveExisting(existing, input.content, input.messageType);
     }
   }
 
@@ -201,8 +309,14 @@ export class ChatMessageCommandService {
   private resolveExisting(
     message: ChatMessage,
     canonicalContent: string,
+    expectedMessageType: 'text' | 'image',
   ): SendResult {
-    if (message.content !== canonicalContent) {
+    // Trùng clientMessageId chỉ coi là "gửi lại" khi CÙNG loại và CÙNG nội dung.
+    // Khác loại (văn bản ↔ ảnh) hoặc khác nội dung → 409, không trả nhầm tin cũ.
+    if (
+      message.messageType !== expectedMessageType ||
+      message.content !== canonicalContent
+    ) {
       throw chatIdempotencyConflict();
     }
     if (!message.sequence) {

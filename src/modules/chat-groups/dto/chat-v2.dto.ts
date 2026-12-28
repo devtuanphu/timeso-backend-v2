@@ -19,6 +19,20 @@ export class SendChatMessageDto {
   content: string;
 }
 
+/**
+ * Body multipart của POST :id/messages/image. `file` đi qua interceptor, không
+ * nằm trong DTO. `content` là chú thích (tuỳ chọn) — cùng kiểm tra/giới hạn với
+ * tin nhắn văn bản; rỗng thì nội dung lưu là '[Hình ảnh]'.
+ */
+export class SendChatImageDto {
+  @IsUUID('4')
+  clientMessageId: string;
+
+  @IsOptional()
+  @IsString()
+  content?: string;
+}
+
 export class HistoryMessagesQueryDto {
   @IsOptional()
   @Matches(/^[1-9]\d{0,18}$/)

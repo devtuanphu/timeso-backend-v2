@@ -7,6 +7,10 @@ export const CHAT_HTTP_LIMITS = {
   list: { max: 120, windowMs: 60_000 },
   history: { max: 120, windowMs: 60_000 },
   media: { max: 60, windowMs: 60_000 },
+  // Mỗi ảnh là một request riêng; mở một hội thoại nhiều ảnh (và xem phóng to)
+  // bùng nổ nhiều lượt đọc cùng lúc, nên hạn mức cao hơn các read khác để không
+  // chặn việc mở nhóm, vẫn chặn lạm dụng.
+  image: { max: 300, windowMs: 60_000 },
   typing: { max: 10, windowMs: 5_000 },
 } as const;
 
