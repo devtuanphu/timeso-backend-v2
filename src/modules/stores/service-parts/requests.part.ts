@@ -2161,11 +2161,14 @@ export class StoresRequestsPart {
   /**
    * Gắn thêm `estimatedCost` (number | null) vào từng dòng của danh sách nghỉ
    * phép / tăng ca cho màn phê duyệt của chủ (trường chỉ thêm, client cũ bỏ qua):
-   * - "Bổ sung công" (isSupplement, không gắn ca) → null (chưa ước tính được).
-   * - Tăng ca (type OVERTIME, có gắn ca) → đơn giá giờ × số giờ tăng ca (chỉ với
-   *   hợp đồng trả theo giờ; hợp đồng khác → null, xem estimateShiftCost).
-   * - Nghỉ phép / đi trễ / về sớm / nghỉ đột xuất → 0 (không phát sinh chi phí
-   *   mới: ca nghỉ không trả lương, phần đã làm nằm ở ca gốc đã có ngân sách).
+   * - Tăng ca (OVERTIME, có gắn ca) và "Bổ sung công" (isSupplement, không gắn
+   *   ca) → đơn giá giờ × số giờ của đơn. Chỉ với hợp đồng trả theo giờ; hợp
+   *   đồng khác hoặc đơn thiếu giờ → null (xem estimateShiftCost).
+   * - Đi trễ / về sớm → số ÂM: −(đơn giá giờ × số giờ bị cắt khỏi ca), xem
+   *   lateEarlyCutHours. Không tìm được ca / hợp đồng không theo giờ → null.
+   *   Ca đăng ký tương ứng được tính theo giờ gốc (getShiftRegistrations) nên
+   *   phần cắt chỉ bị trừ một lần.
+   * - Nghỉ phép / nghỉ đột xuất → 0 (không phát sinh chi phí mới).
    * Không log số tiền; mọi lỗi tính toán đã được estimateShiftCost nuốt về null.
    */
   async tagLeaveEstimatedCost(
@@ -2175,17 +2178,42 @@ export class StoresRequestsPart {
   ): Promise<void> {
     if (!rows?.length) return;
     const cache = createEstimateCostCache();
+    const cuts = await this.lateEarlyCutHours(storeId, rows);
     for (const row of rows) {
-      if (row?.isSupplement) {
-        row.estimatedCost = null;
+      const type = String(row?.type ?? '').toUpperCase();
+      if (!row?.isSupplement && (type === 'LATE' || type === 'EARLY')) {
+        const cut = cuts.get(row.id);
+        if (!cut) {
+          row.estimatedCost = null;
+          continue;
+        }
+        const cost = await this.estimateShiftCost(
+          {
+            employeeProfileId: row?.employeeProfileId ?? null,
+            storeId,
+            workShiftId: cut.workShiftId,
+            workDate: cut.workDate,
+            start: cut.from,
+            end: cut.to,
+            hours: cut.hours,
+            hourlyOnly: true,
+          },
+          cache,
+        );
+        // `cost ? -cost : cost`: giữ null, và không sinh ra -0.
+        row.estimatedCost = cost ? -cost : cost;
         continue;
       }
-      if (String(row?.type ?? '').toUpperCase() !== 'OVERTIME') {
+      if (!row?.isSupplement && type !== 'OVERTIME') {
         row.estimatedCost = 0;
         continue;
       }
       const minutes = overtimeLengthMinutes(row?.startTime, row?.endTime);
-      const hours = minutes != null ? minutes / 60 : 0;
+      if (minutes == null && row?.isSupplement) {
+        // Đơn bổ sung công không ghi giờ: không ước tính được.
+        row.estimatedCost = null;
+        continue;
+      }
       row.estimatedCost = await this.estimateShiftCost(
         {
           employeeProfileId: row?.employeeProfileId ?? null,
@@ -2193,12 +2221,124 @@ export class StoresRequestsPart {
           workDate: row?.startDate
             ? String(row.startDate).slice(0, 10)
             : null,
-          hours,
+          hours: minutes != null ? minutes / 60 : 0,
           hourlyOnly: true,
         },
         cache,
       );
     }
+  }
+
+  /**
+   * Số giờ một đơn đi trễ / về sớm cắt khỏi ca, theo id đơn:
+   * - Đơn đã áp vào ca (ca giữ late_request_id / early_request_id của đơn):
+   *   đúng mốc đã dời (adjusted_start_at / adjusted_end_at) so với giờ gốc —
+   *   mốc này có thể khác giờ xin (vd đã chấm công vào trước giờ xin trễ).
+   * - Đơn chờ duyệt / bị từ chối: giờ xin so với giờ gốc của ca gắn với đơn.
+   * Đơn không gắn ca nào tìm được thì không có trong kết quả (→ null).
+   */
+  async lateEarlyCutHours(
+    this: StoresService,
+    storeId: string,
+    rows: any[],
+  ): Promise<
+    Map<
+      string,
+      {
+        hours: number;
+        from: Date;
+        to: Date;
+        workShiftId: string | null;
+        workDate: string;
+      }
+    >
+  > {
+    const result = new Map<
+      string,
+      {
+        hours: number;
+        from: Date;
+        to: Date;
+        workShiftId: string | null;
+        workDate: string;
+      }
+    >();
+    const requests = rows.filter((row) => {
+      const type = String(row?.type ?? '').toUpperCase();
+      return (
+        row?.id && !row?.isSupplement && (type === 'LATE' || type === 'EARLY')
+      );
+    });
+    if (!requests.length) return result;
+    const requestIds = requests.map((row) => row.id);
+    const linkedIds = [
+      ...new Set(
+        requests
+          .map((row) => row.shiftAssignment?.id ?? row.shiftAssignmentId)
+          .filter(Boolean),
+      ),
+    ];
+    let assignments: ShiftAssignment[] = [];
+    try {
+      assignments = await this.shiftAssignmentRepository.find({
+        where: [
+          ...(linkedIds.length
+            ? [{ id: In(linkedIds), shiftSlot: { cycle: { storeId } } }]
+            : []),
+          { lateRequestId: In(requestIds), shiftSlot: { cycle: { storeId } } },
+          { earlyRequestId: In(requestIds), shiftSlot: { cycle: { storeId } } },
+        ],
+        relations: ['shiftSlot', 'shiftSlot.workShift'],
+      });
+    } catch {
+      // Danh sách vẫn hiển thị; số tiền của đơn đi trễ / về sớm về null.
+      return result;
+    }
+    const byId = new Map(assignments.map((item) => [item.id, item]));
+    const byLate = new Map(
+      assignments
+        .filter((item) => item.lateRequestId)
+        .map((item) => [item.lateRequestId as string, item]),
+    );
+    const byEarly = new Map(
+      assignments
+        .filter((item) => item.earlyRequestId)
+        .map((item) => [item.earlyRequestId as string, item]),
+    );
+    for (const row of requests) {
+      const isLate = String(row.type).toUpperCase() === 'LATE';
+      const applied = (isLate ? byLate : byEarly).get(row.id);
+      const assignment =
+        applied ?? byId.get(row.shiftAssignment?.id ?? row.shiftAssignmentId);
+      if (!assignment || assignment.employeeId !== row.employeeProfileId) {
+        continue;
+      }
+      const window = effectiveWindowOf(assignment);
+      const { scheduledStart, scheduledEnd } = window;
+      if (!scheduledStart || !scheduledEnd || !assignment.shiftSlot) continue;
+      const workDate = String(assignment.shiftSlot.workDate).slice(0, 10);
+      const moved = applied
+        ? isLate
+          ? window.start
+          : window.end
+        : resolveRequestedInstant(
+            window,
+            workDate,
+            isLate ? row.startTime : row.endTime,
+          );
+      if (!moved) continue;
+      const from = isLate ? scheduledStart : moved;
+      const to = isLate ? moved : scheduledEnd;
+      const hours = Math.max(0, (to.getTime() - from.getTime()) / 3_600_000);
+      result.set(row.id, {
+        hours,
+        from,
+        to,
+        workShiftId: assignment.shiftSlot.workShiftId ?? null,
+        workDate,
+      });
+    }
+    return result;
   }
 
   /** Overtime and "bổ sung công" requests of a store as OVERTIME leave rows. */

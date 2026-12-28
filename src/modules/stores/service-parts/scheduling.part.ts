@@ -6481,6 +6481,12 @@ export class StoresSchedulingPart {
       status?: string;
       /** Tuỳ chọn `YYYY-MM`: chỉ lấy ca có ngày làm trong tháng (màn phê duyệt). */
       month?: string;
+      /**
+       * Tuỳ chọn (tab Đã duyệt / Đã từ chối của màn phê duyệt): chỉ giữ ca do
+       * nhân viên đăng ký rồi chủ duyệt / từ chối, bỏ ca chủ tự xếp và ca bị
+       * huỷ thường. Xem keepReviewedRegistrations.
+       */
+      reviewedOnly?: boolean;
     },
     accountId?: string,
   ) {
@@ -6563,7 +6569,7 @@ export class StoresSchedulingPart {
       };
     }
 
-    const rows = await this.shiftAssignmentRepository.find({
+    const found = await this.shiftAssignmentRepository.find({
       where,
       relations: [
         'shiftSlot',
@@ -6576,6 +6582,11 @@ export class StoresSchedulingPart {
       ],
       order: { createdAt: 'DESC' },
     });
+    // Lọc trước khi ước tính chi phí: ca bị loại không tốn truy vấn lương.
+    const rows =
+      filters.reviewedOnly && scopedStoreId
+        ? await this.keepReviewedRegistrations(scopedStoreId, found)
+        : found;
 
     // Additive `estimatedCost` (number | null) cho màn phê duyệt của chủ: dự kiến
     // chi phí của ca theo đúng công thức lương. Chỉ tính được khi biết cửa hàng
@@ -6590,6 +6601,10 @@ export class StoresSchedulingPart {
     const cache = createEstimateCostCache();
     for (const row of rows) {
       const window = effectiveWindowOf(row);
+      // Đầu ca / cuối ca đã dời theo đơn đi trễ / về sớm được duyệt thì tính
+      // theo giờ gốc: phần giờ bị cắt là số âm của chính đơn đó trong danh
+      // sách nghỉ phép (tagLeaveEstimatedCost) — tính theo giờ đã dời nữa là
+      // trừ hai lần. Giờ chủ tự sửa (không có đơn) vẫn theo giờ đang áp dụng.
       const estimatedCost = await this.estimateShiftCost(
         {
           employeeProfileId: row.employeeId,
@@ -6598,8 +6613,8 @@ export class StoresSchedulingPart {
           workDate: row.shiftSlot?.workDate
             ? String(row.shiftSlot.workDate).slice(0, 10)
             : null,
-          start: window.start,
-          end: window.end,
+          start: row.lateRequestId ? window.scheduledStart : window.start,
+          end: row.earlyRequestId ? window.scheduledEnd : window.end,
         },
         cache,
       );
@@ -6607,5 +6622,59 @@ export class StoresSchedulingPart {
         estimatedCost;
     }
     return rows;
+  }
+
+  /**
+   * Chỉ giữ ca là "đăng ký ca đã được xét": bảng shift_assignments không ghi
+   * ca do nhân viên đăng ký hay chủ xếp (cả hai đều thành APPROVED), nên dựa
+   * vào nhật ký thao tác — cùng luật với danh sách yêu cầu của nhân viên
+   * (shift-aggregation.service):
+   * - APPROVED / CONFIRMED / COMPLETED: có nhật ký "chủ duyệt đăng ký", hoặc
+   *   nhật ký tạo ở trạng thái PENDING (PENDING chỉ lên APPROVED qua duyệt;
+   *   phòng khi nhật ký duyệt ghi hỏng vì logActivity không bao giờ throw).
+   * - CANCELLED: phải có nhật ký "từ chối" — tự huỷ / chủ gỡ ca không phải từ chối.
+   * - PENDING: giữ nguyên (đang chờ duyệt thì chắc chắn là nhân viên đăng ký).
+   */
+  async keepReviewedRegistrations(
+    this: StoresService,
+    storeId: string,
+    rows: ShiftAssignment[],
+  ): Promise<ShiftAssignment[]> {
+    const ids = rows
+      .filter((row) => row.status !== ShiftAssignmentStatus.PENDING)
+      .map((row) => row.id);
+    if (!ids.length) return rows;
+    const logs: Array<{ resource_id: string; action: string }> =
+      await this.shiftAssignmentRepository.manager.query(
+        `SELECT DISTINCT resource_id, action FROM activity_logs
+          WHERE store_id = $1
+            AND resource_id = ANY($2::uuid[])
+            AND (action IN ($3, $4)
+                 OR (action = $5 AND params->>'status' = $6))`,
+        [
+          storeId,
+          ids,
+          ACTIVITY_ACTIONS.SHIFT_REGISTRATION_APPROVED,
+          ACTIVITY_ACTIONS.SHIFT_REGISTRATION_REJECTED,
+          ACTIVITY_ACTIONS.SHIFT_REGISTRATION_CREATED,
+          ShiftAssignmentStatus.PENDING,
+        ],
+      );
+    const approved = new Set<string>();
+    const rejected = new Set<string>();
+    for (const log of logs) {
+      if (log.action === ACTIVITY_ACTIONS.SHIFT_REGISTRATION_REJECTED) {
+        rejected.add(log.resource_id);
+      } else {
+        approved.add(log.resource_id);
+      }
+    }
+    return rows.filter((row) => {
+      if (row.status === ShiftAssignmentStatus.PENDING) return true;
+      if (row.status === ShiftAssignmentStatus.CANCELLED) {
+        return rejected.has(row.id);
+      }
+      return approved.has(row.id);
+    });
   }
 }

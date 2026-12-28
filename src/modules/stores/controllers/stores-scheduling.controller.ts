@@ -89,6 +89,11 @@ export class StoresSchedulingController {
     required: false,
     description: 'YYYY-MM (ngày làm)',
   })
+  @ApiQuery({
+    name: 'reviewedOnly',
+    required: false,
+    description: 'true: chỉ ca nhân viên đăng ký mà chủ đã duyệt / từ chối',
+  })
   async getShiftRegistrationsEarly(
     @Query('storeId') storeId?: string,
     @Query('employeeProfileId') employeeProfileId?: string,
@@ -96,11 +101,18 @@ export class StoresSchedulingController {
     @GetUser() user?: any,
     // Cuối danh sách để giữ thứ tự tham số cũ (spec / nơi gọi trực tiếp).
     @Query('month') month?: string,
+    @Query('reviewedOnly') reviewedOnly?: string,
   ) {
     return this.storesService.getShiftRegistrations(
-      month === undefined
-        ? { storeId, employeeProfileId, status }
-        : { storeId, employeeProfileId, status, month },
+      {
+        storeId,
+        employeeProfileId,
+        status,
+        ...(month === undefined ? {} : { month }),
+        ...(reviewedOnly === 'true' || reviewedOnly === '1'
+          ? { reviewedOnly: true }
+          : {}),
+      },
       user?.userId,
     );
   }
@@ -724,6 +736,11 @@ export class StoresSchedulingController {
     required: false,
     description: 'YYYY-MM (ngày làm)',
   })
+  @ApiQuery({
+    name: 'reviewedOnly',
+    required: false,
+    description: 'true: chỉ ca nhân viên đăng ký mà chủ đã duyệt / từ chối',
+  })
   async getShiftRegistrations(
     @Query('storeId') storeId?: string,
     @Query('employeeProfileId') employeeProfileId?: string,
@@ -731,11 +748,18 @@ export class StoresSchedulingController {
     @GetUser() user?: any,
     // Cuối danh sách để giữ thứ tự tham số cũ (spec / nơi gọi trực tiếp).
     @Query('month') month?: string,
+    @Query('reviewedOnly') reviewedOnly?: string,
   ) {
     return this.storesService.getShiftRegistrations(
-      month === undefined
-        ? { storeId, employeeProfileId, status }
-        : { storeId, employeeProfileId, status, month },
+      {
+        storeId,
+        employeeProfileId,
+        status,
+        ...(month === undefined ? {} : { month }),
+        ...(reviewedOnly === 'true' || reviewedOnly === '1'
+          ? { reviewedOnly: true }
+          : {}),
+      },
       user?.userId,
     );
   }
