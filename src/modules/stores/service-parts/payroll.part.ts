@@ -30,7 +30,25 @@ import {
   CreateEmployeePaymentHistoryDto,
   UpdateEmployeePaymentHistoryDto,
 } from '../dto/employee-payment-history.dto';
-import { join } from 'path';
+import { join, resolve, isAbsolute } from 'path';
+import { mkdir, writeFile, unlink, access } from 'fs/promises';
+import { randomUUID } from 'crypto';
+import * as QRCode from 'qrcode';
+import { formatVnNumber } from '../../../common/utils/money';
+import { buildVietQrPayload } from '../payroll/vietqr';
+import { resolveBankBin } from '../payroll/napas-banks';
+import {
+  RECEIPT_DIR,
+  isSafeReceiptFilename,
+  receiptContentType,
+  receiptUrl,
+  receiptImageCorrupt,
+  receiptImageInvalid,
+} from '../payroll/receipt-upload';
+import {
+  detectImageExtension,
+  stripImageMetadata,
+} from '../../chat-groups/group-avatar-upload';
 import {
   SalaryAdjustment,
   AdjustmentType,
@@ -5515,15 +5533,19 @@ export class StoresPayrollPart {
         const totalApproved = approvedAdvances.reduce((sum, adv) => {
           return sum + Number(adv.approvedAmount || adv.requestedAmount);
         }, 0);
+        const approvedCountBefore = approvedAdvances.length;
 
-        const requestMonth =
-          new Date(request.employeeSalary.month).getMonth() + 1;
-        const nextMonth = (requestMonth % 12) + 1;
+        const requestMonth = String(
+          new Date(request.employeeSalary.month).getMonth() + 1,
+        ).padStart(2, '0');
 
-        let warningMessage: string | null = null;
-        if (totalApproved > 0) {
-          warningMessage = `Đã ứng lương tháng ${requestMonth}. Nếu tiếp tục sẽ cấn trừ qua tháng ${nextMonth}`;
-        }
+        // Thông báo TRUNG LẬP (không còn ngụ ý "cấn trừ qua tháng sau"): chỉ nêu
+        // đã ứng bao nhiêu lần trong tháng và tổng tiền. Giữ nguyên tên trường
+        // `warningMessage` (string | null) để app chủ/app staff cũ không vỡ.
+        const warningMessage: string | null =
+          approvedCountBefore > 0
+            ? `Đã ứng ${approvedCountBefore} lần trong tháng ${requestMonth} · tổng ${formatVnNumber(totalApproved, 0)}₫`
+            : null;
 
         return {
           ...request,
@@ -5535,6 +5557,7 @@ export class StoresPayrollPart {
             employeeTypeName: request.employeeProfile.employeeType?.name,
           },
           warningMessage,
+          approvedCountBefore,
           totalApprovedBefore: totalApproved,
         };
       }),
@@ -6090,6 +6113,389 @@ export class StoresPayrollPart {
       : undefined;
   }
 
+  /**
+   * View công khai của một hàng lịch sử thanh toán. LUÔN loại bỏ 3 cột nội bộ
+   * (previousPaymentStatus, receiptFilename, employeeSalaryId) — chúng không
+   * bao giờ được lọt ra client. `hasReceipt` / `receiptUrl` CHỈ lộ cho người
+   * xem là chủ cửa hàng (route đọc biên lai là owner-only); nhân viên và màn
+   * lịch sử lương của app staff không nhận hai trường này. Dùng một chỗ duy
+   * nhất để mọi nơi trả `EmployeePaymentHistory` đều strip giống nhau.
+   */
+  paymentHistoryView(
+    this: StoresService,
+    row: EmployeePaymentHistory,
+    opts: { viewerIsOwner: boolean },
+  ): Record<string, unknown> {
+    const {
+      previousPaymentStatus: _prev,
+      receiptFilename,
+      employeeSalaryId: _salaryId,
+      ...rest
+    } = row as EmployeePaymentHistory & Record<string, unknown>;
+    const view: Record<string, unknown> = { ...rest };
+    if (opts.viewerIsOwner) {
+      view.hasReceipt = !!receiptFilename;
+      view.receiptUrl = receiptFilename ? receiptUrl(row.id) : null;
+    }
+    return view;
+  }
+
+  /**
+   * Dựng thông tin chuyển khoản + mã QR VietQR cho E1 (trả lương) / E3 (ứng
+   * lương). addInfo không dấu "Luong thang MM YYYY" / "Ung luong thang MM YYYY"
+   * (banking app hay làm hỏng dấu, EMVCo đo độ dài theo byte). Không tải được
+   * QR thì trả `qrUnavailableReason` để popup vẫn mở ở chế độ rút gọn. KHÔNG
+   * log số tài khoản / số tiền / payload.
+   */
+  async buildTransferInfo(
+    this: StoresService,
+    params: {
+      amount: number;
+      salaryMonth: Date | string | null;
+      recipientName: string | null;
+      bankName: string | null;
+      accountNumber: string | null;
+      purpose: 'SALARY' | 'ADVANCE';
+    },
+  ): Promise<{
+    amount: number;
+    salaryMonth: string | null;
+    recipientName: string | null;
+    bankName: string | null;
+    bankCode: string | null;
+    accountNumber: string | null;
+    transferContent: string;
+    qrDataUrl: string | null;
+    qrUnavailableReason: 'NO_BANK_INFO' | 'NO_BANK_BIN' | null;
+  }> {
+    const amount = Math.round(Number(params.amount) || 0);
+
+    // Tháng lương dạng chuỗi 'YYYY-MM-DD' (cột 'date' của TypeORM trả chuỗi),
+    // hoặc Date — tách MM / YYYY độc lập locale (không toLocaleString).
+    const monthStr =
+      typeof params.salaryMonth === 'string'
+        ? params.salaryMonth
+        : params.salaryMonth instanceof Date
+          ? params.salaryMonth.toISOString().slice(0, 10)
+          : '';
+    const [yyyy = '', mm = ''] = monthStr.split('-');
+    const monthYear = mm && yyyy ? `${mm} ${yyyy}` : '';
+    const transferContent =
+      params.purpose === 'ADVANCE'
+        ? `Ung luong thang ${monthYear}`.trim()
+        : `Luong thang ${monthYear}`.trim();
+
+    // Số tài khoản/thẻ NAPAS tối đa 19 ký tự; 34 (độ dài IBAN) là trần an toàn.
+    const MAX_QR_ACCOUNT_LENGTH = 34;
+    const sanitizedAccount = (params.accountNumber ?? '').replace(
+      /[^A-Za-z0-9]/g,
+      '',
+    );
+    const resolved = params.bankName ? resolveBankBin(params.bankName) : null;
+
+    let qrDataUrl: string | null = null;
+    let qrUnavailableReason: 'NO_BANK_INFO' | 'NO_BANK_BIN' | null = null;
+    if (!params.bankName || !sanitizedAccount) {
+      qrUnavailableReason = 'NO_BANK_INFO';
+    } else if (!resolved || sanitizedAccount.length > MAX_QR_ACCOUNT_LENGTH) {
+      // Không ra BIN, hoặc số tài khoản dài bất thường (cột là text tự do):
+      // trường độ dài của EMVCo chỉ có 2 chữ số, quá dài sẽ ra QR sai cấu trúc
+      // mà app ngân hàng không đọc được — thà không có QR.
+      qrUnavailableReason = 'NO_BANK_BIN';
+    } else {
+      const payload = buildVietQrPayload({
+        bin: resolved.bin,
+        accountNumber: sanitizedAccount,
+        amountVnd: amount,
+        addInfo: transferContent,
+      });
+      qrDataUrl = await QRCode.toDataURL(payload, {
+        errorCorrectionLevel: 'M',
+        margin: 2,
+        width: 480,
+      });
+    }
+
+    return {
+      amount,
+      salaryMonth: monthStr || null,
+      recipientName: params.recipientName ?? null,
+      bankName: params.bankName ?? null,
+      bankCode: resolved?.code ?? null,
+      accountNumber: params.accountNumber ?? null,
+      transferContent,
+      qrDataUrl,
+      qrUnavailableReason,
+    };
+  }
+
+  /** E1: thông tin chuyển khoản trả lương cho một phiếu (amount = netSalary). */
+  async getSalaryTransferInfo(this: StoresService, salaryId: string) {
+    const salary = await this.employeeSalaryRepository.findOne({
+      where: { id: salaryId },
+      relations: ['employeeProfile', 'employeeProfile.account'],
+    });
+    if (!salary) throw new NotFoundException('Không tìm thấy phiếu lương');
+    const account = salary.employeeProfile?.account;
+    const finance = account
+      ? await this.financeRepository.findOne({
+          where: { accountId: account.id },
+        })
+      : null;
+    return this.buildTransferInfo({
+      amount: Number(salary.netSalary),
+      salaryMonth: salary.month,
+      recipientName: account?.fullName ?? null,
+      bankName: finance?.bankName ?? null,
+      accountNumber: finance?.bankNumber ?? null,
+      purpose: 'SALARY',
+    });
+  }
+
+  /** E3: thông tin chuyển khoản ứng lương (chỉ khi đã duyệt; amount = approved). */
+  async getAdvanceTransferInfo(this: StoresService, requestId: string) {
+    const request = await this.salaryAdvanceRequestRepository.findOne({
+      where: { id: requestId },
+      relations: ['employeeProfile', 'employeeProfile.account', 'employeeSalary'],
+    });
+    if (!request)
+      throw new NotFoundException('Không tìm thấy yêu cầu ứng lương');
+    if (request.status !== AdvanceRequestStatus.APPROVED) {
+      throw new BadRequestException({
+        statusCode: 400,
+        code: 'ADVANCE_NOT_APPROVED',
+        message: 'Yêu cầu ứng lương chưa được duyệt',
+      });
+    }
+    const account = request.employeeProfile?.account;
+    const finance = account
+      ? await this.financeRepository.findOne({
+          where: { accountId: account.id },
+        })
+      : null;
+    return this.buildTransferInfo({
+      amount: Number(request.approvedAmount ?? request.requestedAmount),
+      salaryMonth: request.employeeSalary?.month ?? null,
+      recipientName: account?.fullName ?? null,
+      bankName: finance?.bankName ?? null,
+      accountNumber: finance?.bankNumber ?? null,
+      purpose: 'ADVANCE',
+    });
+  }
+
+  /**
+   * E2: hoàn tác một lần trả lương trong vòng 30 phút. Khoá phiếu lương
+   * FOR UPDATE, rồi tìm ĐÚNG hàng lịch sử do `payEmployeeSalary` tạo
+   * (employee_salary_id + previous_payment_status NOT NULL) — không "hàng mới
+   * nhất của tháng", vì có thể có hàng tạo tay. Khôi phục trạng thái cũ bằng
+   * UPDATE có điều kiện "đang = Đã thanh toán" (0 dòng → 409), xoá cứng hàng
+   * lịch sử, rồi xoá tệp biên lai best-effort SAU commit. Phiếu đang tạm ngưng
+   * không ảnh hưởng (không chặn hoàn tác).
+   */
+  async undoPayEmployeeSalary(
+    this: StoresService,
+    salaryId: string,
+    actorAccountId?: string,
+  ) {
+    const salary = await this.employeeSalaryRepository.findOne({
+      where: { id: salaryId },
+      relations: ['monthlyPayroll'],
+    });
+    if (!salary) throw new NotFoundException('Không tìm thấy phiếu lương');
+    // Bảng lương tháng có thể đã bị xoá sau khi phiếu được trả: báo 404 thay
+    // vì đọc `.storeId` của null (500).
+    const payrollStoreId = salary.monthlyPayroll?.storeId;
+    if (!payrollStoreId) {
+      throw new NotFoundException('Không tìm thấy bảng lương của phiếu này');
+    }
+    const store = await this.storeRepository.findOne({
+      where: { id: payrollStoreId },
+      select: ['id'],
+    });
+    if (!store) throw new NotFoundException('Không tìm thấy cửa hàng');
+
+    const THIRTY_MINUTES_MS = 30 * 60 * 1000;
+    let removedReceiptFilename: string | null = null;
+    let undoneHistoryId = '';
+    let restoredStatus: PaymentStatus = PaymentStatus.PENDING;
+
+    await this.dataSource.transaction(async (manager) => {
+      const locked = await manager.getRepository(EmployeeSalary).findOne({
+        where: { id: salary.id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!locked) throw new NotFoundException('Không tìm thấy phiếu lương');
+      if (locked.paymentStatus !== PaymentStatus.PAID) {
+        throw new ConflictException({
+          statusCode: 409,
+          code: 'PAY_NOT_PAID',
+          message: 'Phiếu lương chưa ở trạng thái đã thanh toán',
+        });
+      }
+      const history = await manager
+        .getRepository(EmployeePaymentHistory)
+        .findOne({
+          where: {
+            employeeSalaryId: salary.id,
+            previousPaymentStatus: Not(IsNull()),
+          },
+          order: { paymentDate: 'DESC' },
+        });
+      if (!history) {
+        throw new ConflictException({
+          statusCode: 409,
+          code: 'PAY_UNDO_UNAVAILABLE',
+          message: 'Không tìm thấy lần trả lương để hoàn tác',
+        });
+      }
+      const paidAt = locked.paidAt ? new Date(locked.paidAt) : null;
+      if (!paidAt || Date.now() - paidAt.getTime() > THIRTY_MINUTES_MS) {
+        throw new ConflictException({
+          statusCode: 409,
+          code: 'PAY_UNDO_EXPIRED',
+          message: 'Đã quá thời gian cho phép hoàn tác (30 phút)',
+        });
+      }
+      const prev = history.previousPaymentStatus as PaymentStatus;
+      const claimed = await manager
+        .createQueryBuilder()
+        .update(EmployeeSalary)
+        .set({ paymentStatus: prev, paidAt: null })
+        .where('id = :id', { id: salary.id })
+        .andWhere('payment_status = :paid', { paid: PaymentStatus.PAID })
+        .execute();
+      if (!claimed.affected) {
+        throw new ConflictException({
+          statusCode: 409,
+          code: 'PAY_UNDO_UNAVAILABLE',
+          message: 'Không thể hoàn tác (trạng thái phiếu lương đã đổi)',
+        });
+      }
+      removedReceiptFilename = history.receiptFilename ?? null;
+      undoneHistoryId = history.id;
+      restoredStatus = prev;
+      await manager.getRepository(EmployeePaymentHistory).remove(history);
+    });
+
+    // Xoá tệp biên lai mồ côi SAU khi commit (best-effort; không chặn luồng).
+    if (removedReceiptFilename && isSafeReceiptFilename(removedReceiptFilename)) {
+      await unlink(resolve(join(RECEIPT_DIR, removedReceiptFilename))).catch(
+        () => undefined,
+      );
+    }
+
+    await this.logActivity(null, {
+      storeId: store.id,
+      actorAccountId: actorAccountId ?? null,
+      subjectEmployeeProfileId: salary.employeeProfileId,
+      action: ACTIVITY_ACTIONS.PAYSLIP_PAY_UNDONE,
+      resourceType: 'payslip',
+      resourceId: salary.id,
+      params: { month: this.activityMonth(salary.month) },
+      idempotencyKey: `${ACTIVITY_ACTIONS.PAYSLIP_PAY_UNDONE}:${undoneHistoryId}`,
+    });
+
+    return {
+      message: 'Đã hoàn tác thanh toán lương',
+      paymentStatus: restoredStatus,
+    };
+  }
+
+  /**
+   * E4: đính ảnh biên lai vào một bản ghi thanh toán. Giữ trong bộ nhớ, nhận ra
+   * đúng là ảnh (magic bytes) + bỏ metadata (EXIF/GPS) trước khi ghi ra
+   * ./uploads-private. Thay ảnh cũ thì xoá tệp cũ best-effort sau khi lưu.
+   */
+  async attachPaymentReceipt(
+    this: StoresService,
+    historyId: string,
+    buffer: Buffer,
+  ) {
+    const history = await this.employeePaymentHistoryRepository.findOne({
+      where: { id: historyId },
+    });
+    if (!history)
+      throw new NotFoundException('Không tìm thấy lịch sử thanh toán');
+
+    const extension = detectImageExtension(buffer);
+    if (!extension) throw receiptImageInvalid();
+    let clean: Buffer;
+    try {
+      clean = stripImageMetadata(buffer, extension);
+    } catch {
+      throw receiptImageCorrupt();
+    }
+
+    const fileName = `${randomUUID()}${extension}`;
+    await mkdir(RECEIPT_DIR, { recursive: true });
+    await writeFile(join(RECEIPT_DIR, fileName), clean);
+
+    const previous = history.receiptFilename;
+    history.receiptFilename = fileName;
+    try {
+      await this.employeePaymentHistoryRepository.save(history);
+    } catch (error) {
+      await unlink(join(RECEIPT_DIR, fileName)).catch(() => undefined);
+      throw error;
+    }
+    if (previous && isSafeReceiptFilename(previous)) {
+      await unlink(resolve(join(RECEIPT_DIR, previous))).catch(() => undefined);
+    }
+    return { hasReceipt: true, receiptUrl: receiptUrl(history.id) };
+  }
+
+  /** E5: đường dẫn tệp biên lai để phục vụ (có chặn path traversal). */
+  async resolvePaymentReceipt(
+    this: StoresService,
+    historyId: string,
+  ): Promise<{ absolutePath: string; contentType: string }> {
+    const history = await this.employeePaymentHistoryRepository.findOne({
+      where: { id: historyId },
+      select: ['id', 'receiptFilename'],
+    });
+    if (
+      !history ||
+      !history.receiptFilename ||
+      !isSafeReceiptFilename(history.receiptFilename)
+    ) {
+      throw new NotFoundException('Không tìm thấy biên lai');
+    }
+    const baseDir = resolve(RECEIPT_DIR);
+    const absolutePath = resolve(join(baseDir, history.receiptFilename));
+    if (
+      !isAbsolute(absolutePath) ||
+      (absolutePath !== baseDir && !absolutePath.startsWith(baseDir + '/'))
+    ) {
+      throw new NotFoundException('Không tìm thấy biên lai');
+    }
+    try {
+      await access(absolutePath);
+    } catch {
+      throw new NotFoundException('Không tìm thấy biên lai');
+    }
+    return {
+      absolutePath,
+      contentType: receiptContentType(history.receiptFilename),
+    };
+  }
+
+  /** E6: ghi chú sau thanh toán (rỗng → null). Route riêng, chỉ sửa notes. */
+  async updatePaymentHistoryNote(
+    this: StoresService,
+    historyId: string,
+    notes: string,
+  ) {
+    const history = await this.employeePaymentHistoryRepository.findOne({
+      where: { id: historyId },
+    });
+    if (!history)
+      throw new NotFoundException('Không tìm thấy lịch sử thanh toán');
+    const trimmed = typeof notes === 'string' ? notes.trim() : '';
+    history.notes = trimmed.length ? trimmed : (null as unknown as string);
+    await this.employeePaymentHistoryRepository.save(history);
+    return { id: history.id, notes: history.notes };
+  }
+
   // Employee Payment History (Individual)
   async createEmployeePaymentHistory(
     this: StoresService,
@@ -6122,18 +6528,26 @@ export class StoresPayrollPart {
         dto.paymentAccountId,
       ),
     } as Partial<EmployeePaymentHistory>);
-    return this.employeePaymentHistoryRepository.save(payment);
+    const saved = await this.employeePaymentHistoryRepository.save(payment);
+    // Route chỉ chủ: strip 3 cột nội bộ (A6). Hàng tạo tay nên chúng là null.
+    return this.paymentHistoryView(saved, { viewerIsOwner: true });
   }
 
   async getEmployeePaymentHistories(
     this: StoresService,
     employeeProfileId: string,
   ) {
-    return this.employeePaymentHistoryRepository.find({
+    const rows = await this.employeePaymentHistoryRepository.find({
       where: { employeeProfileId },
       order: { paymentDate: 'DESC' },
       relations: ['store'],
     });
+    // Strip 3 cột nội bộ ở MỌI nơi trả EmployeePaymentHistory (A16). List này
+    // không gắn danh tính người xem → coi như không phải chủ: không kèm
+    // hasReceipt/receiptUrl (biên lai xem qua màn chi tiết lương).
+    return rows.map((row) =>
+      this.paymentHistoryView(row, { viewerIsOwner: false }),
+    );
   }
 
   async getEmployeeSalaryHistory(
@@ -6154,7 +6568,16 @@ export class StoresPayrollPart {
         skip: (page - 1) * limit,
         take: limit,
       });
-    return { data, total, page, limit };
+    // Route này app staff gọi được: strip cột nội bộ, KHÔNG lộ hasReceipt/
+    // receiptUrl cho người xem không phải chủ (A16).
+    return {
+      data: data.map((row) =>
+        this.paymentHistoryView(row, { viewerIsOwner: false }),
+      ),
+      total,
+      page,
+      limit,
+    };
   }
 
   async updateEmployeePaymentHistory(
@@ -6189,7 +6612,9 @@ export class StoresPayrollPart {
       )) as string;
       payment.paymentAccountId = paymentAccountId;
     }
-    return this.employeePaymentHistoryRepository.save(payment);
+    const saved = await this.employeePaymentHistoryRepository.save(payment);
+    // Route chỉ chủ: strip 3 cột nội bộ (A6).
+    return this.paymentHistoryView(saved, { viewerIsOwner: true });
   }
 
   async deleteEmployeePaymentHistory(this: StoresService, id: string) {
@@ -6199,7 +6624,18 @@ export class StoresPayrollPart {
     if (!payment)
       throw new NotFoundException('Không tìm thấy lịch sử thanh toán');
 
-    return this.employeePaymentHistoryRepository.remove(payment);
+    // Giữ tên tệp trước khi xoá hàng: sau khi hàng mất thì không còn gì trỏ tới
+    // ảnh biên lai (ảnh chụp app ngân hàng của chủ) — không dọn ở đây là tệp
+    // nằm lại trên đĩa mãi mãi. Dọn SAU khi xoá hàng, best-effort như hoàn tác.
+    const receiptFilename = payment.receiptFilename;
+    const removed = await this.employeePaymentHistoryRepository.remove(payment);
+    if (receiptFilename && isSafeReceiptFilename(receiptFilename)) {
+      await unlink(resolve(join(RECEIPT_DIR, receiptFilename))).catch(
+        () => undefined,
+      );
+    }
+    // Route chỉ chủ: strip 3 cột nội bộ (A6) khỏi bản ghi vừa xoá trả về.
+    return this.paymentHistoryView(removed, { viewerIsOwner: true });
   }
 
   // Store Payment Accounts
@@ -6377,6 +6813,9 @@ export class StoresPayrollPart {
         paymentAccountId: account.id,
         paymentAccountInfo: `${account.bankName} - ****${account.accountNumber.slice(-4)}`,
         notes: data.notes,
+        // Ghi trạng thái cũ + phiếu lương để hoàn tác đúng hàng này (A4).
+        previousPaymentStatus: locked.paymentStatus,
+        employeeSalaryId: salary.id,
       });
       return manager.getRepository(EmployeePaymentHistory).save(history);
     });
@@ -6389,12 +6828,19 @@ export class StoresPayrollPart {
       resourceType: 'payslip',
       resourceId: salary.id,
       params: { month: this.activityMonth(salary.month) },
-      idempotencyKey: `${ACTIVITY_ACTIONS.PAYSLIP_PAID}:${salary.id}`,
+      // Khoá idempotency theo id HÀNG LỊCH SỬ (mỗi lần trả tạo hàng mới), không
+      // theo id phiếu: sau hoàn tác + trả lại, lần trả mới vẫn ghi được một mục
+      // nhật ký riêng (trước đây khoá theo phiếu sẽ bị gộp mất).
+      idempotencyKey: `${ACTIVITY_ACTIONS.PAYSLIP_PAID}:${paymentHistory.id}`,
     });
 
     return {
       message: 'Thanh toán lương thành công',
-      paymentHistory,
+      // Strip 3 cột nội bộ; chủ trả lương → kèm hasReceipt/receiptUrl. Vẫn giữ
+      // id / amount / paymentDate cho popup thành công (A6).
+      paymentHistory: this.paymentHistoryView(paymentHistory, {
+        viewerIsOwner: true,
+      }),
     };
   }
 
@@ -6641,17 +7087,54 @@ export class StoresPayrollPart {
       payrollStatusText = `Chưa chi trả lương tháng ${monthLabel}`;
     }
 
-    // Lý do tạm ngưng là dữ liệu nhạy cảm: route này nhân viên cũng gọi được,
-    // nên chỉ gắn `suspension` khi người xem là chủ cửa hàng. Xác định quyền sở
-    // hữu tường minh từ account người xem (không suy từ việc qua được guard).
+    // Quyền chủ xác định tường minh từ account người xem (không suy từ guard).
+    // Chỉ khi có người xem mới tra cửa hàng (giữ nguyên hành vi cũ: nhân viên
+    // tự xem không chạm storeRepository).
     let viewerIsOwner = false;
+    let store: {
+      id: string;
+      name: string;
+      ownerAccountId: string;
+    } | null = null;
     if (viewerAccountId) {
-      const store = await this.storeRepository.findOne({
+      store = await this.storeRepository.findOne({
         where: { id: profile.storeId },
-        select: ['id', 'ownerAccountId'],
+        select: ['id', 'name', 'ownerAccountId'],
       });
       viewerIsOwner = !!store && store.ownerAccountId === viewerAccountId;
     }
+
+    // 3b. Lịch sử ứng lương ĐÃ DUYỆT (cùng đợt làm việc với paymentHistory) để
+    // app chủ trộn chung dòng thời gian. Là phần mở rộng CHỈ cho chủ (giống
+    // hasReceipt/suspension): nhân viên tự xem dùng route salary-history riêng,
+    // không nhận field này — nên nhánh ứng lương chỉ chạy cho chủ.
+    let advanceHistory: {
+      id: string;
+      amount: number;
+      salaryMonth: Date | null;
+      approvedAt: Date | null;
+      storeName: string | null;
+    }[] = [];
+    if (viewerIsOwner) {
+      const approvedAdvances = await this.salaryAdvanceRequestRepository.find({
+        where: {
+          employeeProfileId,
+          status: AdvanceRequestStatus.APPROVED,
+          ...(floor ? { createdAt: MoreThanOrEqual(floor) } : {}),
+        },
+        relations: ['employeeSalary'],
+        order: { reviewedAt: 'DESC' },
+      });
+      advanceHistory = approvedAdvances.map((a) => ({
+        id: a.id,
+        amount: Number(a.approvedAmount ?? a.requestedAmount),
+        salaryMonth: a.employeeSalary?.month ?? null,
+        approvedAt: a.reviewedAt ?? null,
+        storeName: store?.name ?? null,
+      }));
+    }
+
+    // Lý do tạm ngưng là dữ liệu nhạy cảm: chỉ gắn `suspension` cho chủ.
     const suspension = viewerIsOwner
       ? this.suspensionView(await this.loadActiveSuspension(salaryRecord.id))
       : undefined;
@@ -6680,8 +7163,12 @@ export class StoresPayrollPart {
       // figures (the contract's allowances, the owner's other deductions)
       // are not listed as if they were.
       ...this.removedPayslipFigures(salaryRecord),
-      // Lịch sử thanh toán
-      paymentHistory: paymentHistory,
+      // Lịch sử thanh toán: strip cột nội bộ; chỉ chủ nhận hasReceipt/receiptUrl.
+      paymentHistory: paymentHistory.map((row) =>
+        this.paymentHistoryView(row, { viewerIsOwner }),
+      ),
+      // Lịch sử ứng lương đã duyệt (để FE trộn dòng thời gian).
+      advanceHistory,
       // Chỉ chủ: chi tiết lần tạm ngưng (null nếu không có). Nhân viên không có.
       ...(viewerIsOwner ? { suspension } : {}),
     };

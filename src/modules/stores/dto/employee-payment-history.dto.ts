@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   IsDateString,
   IsNumber,
@@ -55,6 +55,18 @@ export class UpdateEmployeePaymentHistoryDto extends EmployeePaymentFieldsDto {
   @IsOptional()
   @IsDateString()
   salaryMonth?: string;
+}
+
+/**
+ * Ghi chú sau thanh toán (E6). Route riêng chỉ sửa `notes` (không cho đổi số
+ * tiền / phương thức như PATCH chung). Chuỗi rỗng sau khi trim = xoá ghi chú.
+ */
+export class UpdatePaymentHistoryNoteDto {
+  @ApiProperty({ description: 'Ghi chú (rỗng = xoá), tối đa 500 ký tự' })
+  @IsString()
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @MaxLength(500)
+  notes: string;
 }
 
 export class CreateEmployeePaymentHistoryDto extends EmployeePaymentFieldsDto {

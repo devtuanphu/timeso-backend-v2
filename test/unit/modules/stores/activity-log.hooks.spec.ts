@@ -378,7 +378,8 @@ describe('activity log hooks', () => {
     };
     service.employeePaymentHistoryRepository = {
       create: jest.fn((value: any) => value),
-      save: jest.fn(async (value: any) => value),
+      // save gán id như DB thật: idempotency key giờ khoá theo id hàng lịch sử.
+      save: jest.fn(async (value: any) => ({ id: 'ph-1', ...value })),
     };
     // Đánh dấu đã trả + ghi lịch sử chạy trong một transaction (UPDATE có điều kiện).
     const claim: any = {
@@ -423,7 +424,7 @@ describe('activity log hooks', () => {
       actorAccountId: 'owner-1',
       action: ACTIVITY_ACTIONS.PAYSLIP_PAID,
       params: { month: '2026-09' },
-      idempotencyKey: 'payslip.paid:sal-1',
+      idempotencyKey: 'payslip.paid:ph-1',
     });
     expectCleanParams(entry);
   });

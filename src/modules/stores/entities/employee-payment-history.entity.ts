@@ -45,4 +45,23 @@ export class EmployeePaymentHistory extends BaseEntity {
 
   @Column({ type: 'text', nullable: true })
   notes: string;
+
+  // Trạng thái phiếu lương NGAY TRƯỚC khi lần trả này đổi nó sang "Đã thanh
+  // toán". Chỉ `payEmployeeSalary` ghi; dùng để hoàn tác đúng lần trả (khôi
+  // phục lại trạng thái cũ). NULL = bản ghi tạo tay hoặc trả trước khi có tính
+  // năng hoàn tác → không hoàn tác được. Dữ liệu nội bộ, KHÔNG trả ra API.
+  @Column({ name: 'previous_payment_status', nullable: true })
+  previousPaymentStatus: string;
+
+  // Tên tệp ảnh biên lai trên đĩa (uuid + đuôi) trong ./uploads-private. Dữ
+  // liệu nội bộ, KHÔNG trả ra API (đọc biên lai qua route riêng chỉ chủ xem).
+  @Column({ name: 'receipt_filename', nullable: true })
+  receiptFilename: string;
+
+  // Phiếu lương (employee_salaries.id) mà lần trả này ứng với. Chỉ
+  // `payEmployeeSalary` ghi; hoàn tác tìm đúng hàng theo cột này (không "hàng
+  // mới nhất của tháng", vì có thể có bản ghi tạo tay). Không FK để không ràng
+  // buộc xoá phiếu lương. Dữ liệu nội bộ, KHÔNG trả ra API.
+  @Column({ name: 'employee_salary_id', type: 'uuid', nullable: true })
+  employeeSalaryId: string;
 }

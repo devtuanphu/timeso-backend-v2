@@ -8,6 +8,8 @@ import {
   Body,
   ParseUUIDPipe,
   UseGuards,
+  UseInterceptors,
+  UploadedFile,
   Param,
   Query,
   NotFoundException,
@@ -15,6 +17,8 @@ import {
   BadRequestException,
   Optional,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import type { Response } from 'express';
 import {
   ApiTags,
   ApiOperation,
@@ -44,7 +48,13 @@ import {
 import {
   CreateEmployeePaymentHistoryDto,
   UpdateEmployeePaymentHistoryDto,
+  UpdatePaymentHistoryNoteDto,
 } from '../dto/employee-payment-history.dto';
+import {
+  receiptMulterConfig,
+  RECEIPT_FIELD,
+  receiptImageInvalid,
+} from '../payroll/receipt-upload';
 import {
   PayrollResponseDto,
   SalaryConfigResponseDto,
@@ -776,6 +786,14 @@ export class StoresPayrollController {
     });
   }
 
+  // E3: thông tin chuyển khoản + QR cho một yêu cầu ứng lương ĐÃ DUYỆT (chỉ chủ).
+  @StoreOwnerOnly()
+  @Get('salary-advance-requests/:requestId/transfer-info')
+  @ApiOperation({ summary: 'Thông tin chuyển khoản + mã QR ứng lương' })
+  async getAdvanceTransferInfo(@Param('requestId') requestId: string) {
+    return this.storesService.getAdvanceTransferInfo(requestId);
+  }
+
   // Owner or scoped SALARY_ADVANCE approver (service `assertCanApprove`).
   // `@StoreOwnerOnly()` removed; family `salary-advance-requests` (→ profile →
   // store) keeps StoreResourceAccessGuard scoping it to a member of the store.
@@ -922,6 +940,22 @@ export class StoresPayrollController {
     return this.storesService.payEmployeeSalary(id, body, user?.userId);
   }
 
+  // E1: thông tin chuyển khoản + QR VietQR cho một phiếu lương (chỉ chủ).
+  @StoreOwnerOnly()
+  @Get('salaries/:id/transfer-info')
+  @ApiOperation({ summary: 'Thông tin chuyển khoản + mã QR trả lương' })
+  async getSalaryTransferInfo(@Param('id') id: string) {
+    return this.storesService.getSalaryTransferInfo(id);
+  }
+
+  // E2: hoàn tác một lần trả lương trong 30 phút (chỉ chủ).
+  @StoreOwnerOnly()
+  @Post('salaries/:id/pay/undo')
+  @ApiOperation({ summary: 'Hoàn tác thanh toán lương (trong 30 phút)' })
+  async undoPayEmployeeSalary(@Param('id') id: string, @GetUser() user?: any) {
+    return this.storesService.undoPayEmployeeSalary(id, user?.userId);
+  }
+
   @StoreOwnerOnly()
   @Post('salaries/:id/suspend')
   @ApiOperation({ summary: 'Tạm ngưng thanh toán một phiếu lương' })
@@ -1000,6 +1034,51 @@ export class StoresPayrollController {
   @ApiOperation({ summary: 'Xóa bản ghi thanh toán lương' })
   async deleteEmployeePaymentHistory(@Param('id') id: string) {
     return this.storesService.deleteEmployeePaymentHistory(id);
+  }
+
+  // E4: tải ảnh biên lai cho một bản ghi thanh toán (multipart `file`, chỉ chủ).
+  @StoreOwnerOnly()
+  @Post('employees/payment-histories/:id/receipt')
+  @UseInterceptors(FileInterceptor(RECEIPT_FIELD, receiptMulterConfig))
+  @ApiOperation({ summary: 'Tải ảnh biên lai chuyển khoản lương' })
+  async uploadPaymentReceipt(
+    @Param('id') id: string,
+    @UploadedFile() file: { buffer?: Buffer } | undefined,
+  ) {
+    if (!file?.buffer?.length) throw receiptImageInvalid();
+    return this.storesService.attachPaymentReceipt(id, file.buffer);
+  }
+
+  // E5: đọc lại ảnh biên lai (chỉ chủ; nội dung riêng, không cache dùng chung).
+  @StoreOwnerOnly()
+  @Get('employees/payment-histories/:id/receipt')
+  @ApiOperation({ summary: 'Xem ảnh biên lai chuyển khoản lương' })
+  async getPaymentReceipt(@Param('id') id: string, @Res() res: Response) {
+    const { absolutePath, contentType } =
+      await this.storesService.resolvePaymentReceipt(id);
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    // Ảnh chụp app ngân hàng: không lưu cache ở đâu (URL cũng không đổi khi
+    // thay ảnh, cache sẽ hiện ảnh cũ).
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.sendFile(absolutePath, (err) => {
+      if (err && !res.headersSent) {
+        res
+          .status(404)
+          .json({ statusCode: 404, message: 'Không tìm thấy biên lai' });
+      }
+    });
+  }
+
+  // E6: ghi chú sau thanh toán (route riêng, chỉ sửa notes; chỉ chủ).
+  @StoreOwnerOnly()
+  @Patch('employees/payment-histories/:id/note')
+  @ApiOperation({ summary: 'Cập nhật ghi chú của bản ghi thanh toán' })
+  async updatePaymentHistoryNote(
+    @Param('id') id: string,
+    @Body() body: UpdatePaymentHistoryNoteDto,
+  ) {
+    return this.storesService.updatePaymentHistoryNote(id, body.notes);
   }
 
   // Store Payment Accounts

@@ -438,7 +438,9 @@ export class StoresService {
     readonly cycleTemplateRepository: Repository<CycleShiftTemplate>,
 
     @InjectRepository(AccountFinance)
-    private readonly financeRepository: Repository<AccountFinance>,
+    // readonly (không private) để các service-part (payroll.part) đọc được khi
+    // dựng thông tin chuyển khoản; cùng kiểu khai báo với các repo khác ở đây.
+    readonly financeRepository: Repository<AccountFinance>,
     @InjectRepository(Feedback)
     readonly feedbackRepository: Repository<Feedback>,
     @InjectRepository(EmployeeFace)
