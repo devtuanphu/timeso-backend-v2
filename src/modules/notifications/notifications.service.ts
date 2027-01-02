@@ -158,9 +158,16 @@ export class NotificationsService {
       qb.andWhere('n.type = :type', { type: query.type });
     }
 
-    // Filter by store
+    // Filter by store. A store-scoped list ALSO surfaces the account's own
+    // community notifications (store_id NULL, metadata.kind 'community_*') so the
+    // owner app's store-filtered inbox shows them; any OTHER NULL-store row keeps
+    // its current behaviour (still excluded from a store view). The `\_` escapes
+    // the underscore so it is matched literally (Postgres LIKE default escape).
     if (query.storeId) {
-      qb.andWhere('n.storeId = :storeId', { storeId: query.storeId });
+      qb.andWhere(
+        `(n.storeId = :storeId OR (n.storeId IS NULL AND n.metadata ->> 'kind' LIKE :communityKind))`,
+        { storeId: query.storeId, communityKind: 'community\\_%' },
+      );
     }
 
     // Filter by date range
@@ -241,13 +248,38 @@ export class NotificationsService {
     return { message: 'Đã đánh dấu tất cả thông báo là đã đọc' };
   }
 
-  // Mark all notifications as read for a specific store
+  // Mark all notifications as read for a specific store. Mirrors the store list
+  // clause (findAll): community rows (store_id NULL, metadata.kind 'community_*')
+  // are marked too so the list, badge and "mark all read" stay consistent; other
+  // NULL-store rows keep their current behaviour.
   async markAllAsReadForStore(accountId: string, storeId: string) {
-    await this.notificationRepository.update(
-      { accountId, storeId, isRead: false },
-      { isRead: true, readAt: new Date() },
-    );
+    await this.notificationRepository
+      .createQueryBuilder()
+      .update(Notification)
+      .set({ isRead: true, readAt: new Date() })
+      .where('account_id = :accountId', { accountId })
+      .andWhere('is_read = false')
+      .andWhere(
+        `(store_id = :storeId OR (store_id IS NULL AND metadata ->> 'kind' LIKE :communityKind))`,
+        { storeId, communityKind: 'community\\_%' },
+      )
+      .execute();
     return { message: 'Đã đánh dấu tất cả thông báo của cửa hàng là đã đọc' };
+  }
+
+  // Count unread for a specific store, using the same narrow community clause as
+  // findAll so the store badge matches the store list exactly.
+  async getUnreadCountForStore(accountId: string, storeId: string) {
+    const count = await this.notificationRepository
+      .createQueryBuilder('n')
+      .where('n.accountId = :accountId', { accountId })
+      .andWhere('n.isRead = false')
+      .andWhere(
+        `(n.storeId = :storeId OR (n.storeId IS NULL AND n.metadata ->> 'kind' LIKE :communityKind))`,
+        { storeId, communityKind: 'community\\_%' },
+      )
+      .getCount();
+    return { count };
   }
 
   // Delete notification

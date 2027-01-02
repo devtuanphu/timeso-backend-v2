@@ -11,6 +11,7 @@ import { MailModule } from './modules/mail/mail.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
 import { DevicesModule } from './modules/devices/devices.module';
 import { ChatGroupsModule } from './modules/chat-groups/chat-groups.module';
+import { CommunityModule } from './modules/community/community.module';
 import { AiReportsModule } from './modules/ai-reports/ai-reports.module';
 import { ApproverIdentityChangeModule } from './modules/stores/approver-identity-change.module';
 import { AdminModule } from './modules/admin/admin.module';
@@ -56,6 +57,7 @@ import { getAppBullExtraOptions, getAppScheduleOptions } from './app-runtime.con
     NotificationsModule,
     DevicesModule,
     ChatGroupsModule,
+    CommunityModule,
     // A4(b): global hook letting the accounts module report an approver's CCCD
     // change to the store owner without a stores-module dependency cycle.
     ApproverIdentityChangeModule,

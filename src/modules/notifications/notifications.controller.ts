@@ -54,18 +54,12 @@ export class NotificationsController {
   @ApiResponse({ status: 200, description: 'Số lượng thông báo chưa đọc' })
   async getUnreadCount(@GetUser() user: any, @Query('storeId') storeId?: string) {
     if (storeId) {
-      // Count unread for specific store
-      const result = await this.notificationsService.findAll(user.userId, {
+      // Count unread for a specific store (includes the account's own community
+      // rows via the same narrow clause as the store list, so badge == list).
+      return this.notificationsService.getUnreadCountForStore(
+        user.userId,
         storeId,
-        page: 1,
-        limit: 1,
-      });
-      const unreadCount = await this.notificationsService
-        .getByAccountId(user.userId, true)
-        .then((notifications) =>
-          notifications.filter((n) => n.storeId === storeId).length,
-        );
-      return { count: unreadCount };
+      );
     }
     return this.notificationsService.getUnreadCount(user.userId);
   }

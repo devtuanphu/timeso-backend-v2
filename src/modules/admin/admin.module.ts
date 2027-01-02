@@ -35,6 +35,8 @@ import { AdminFeedbackController } from './controllers/admin-feedback.controller
 import { AdminFeedbackService } from './services/admin-feedback.service';
 import { AdminSettingsController } from './controllers/admin-settings.controller';
 import { AdminSettingsService } from './services/admin-settings.service';
+import { AdminCommunityController } from './controllers/admin-community.controller';
+import { AdminCommunityService } from './services/admin-community.service';
 
 @Module({
   imports: [
@@ -66,6 +68,7 @@ import { AdminSettingsService } from './services/admin-settings.service';
     AdminActivityController,
     AdminFeedbackController,
     AdminSettingsController,
+    AdminCommunityController,
   ],
   providers: [
     AdminJwtStrategy,
@@ -84,6 +87,7 @@ import { AdminSettingsService } from './services/admin-settings.service';
     AdminActivityService,
     AdminFeedbackService,
     AdminSettingsService,
+    AdminCommunityService,
   ],
 })
 export class AdminModule {}
